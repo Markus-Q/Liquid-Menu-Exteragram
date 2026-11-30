@@ -3,8 +3,8 @@ import math
 from java import dynamic_proxy, jarray, jfloat, jint
 from java.lang import System
 from android.animation import ObjectAnimator, PropertyValuesHolder, TimeInterpolator
-from android.graphics.drawable import GradientDrawable
-from android.view import MotionEvent, View
+from android.graphics.drawable import ColorDrawable, Drawable, GradientDrawable, LayerDrawable
+from android.view import Gravity, MotionEvent, View
 from android.view.animation import DecelerateInterpolator
 from android.widget import FrameLayout
 
@@ -22,12 +22,13 @@ __description__ = (
     "a soft glow under the finger and a rubber-band stretch of the menu."
 )
 __author__ = "Claude"
-__version__ = "0.3.1"
+__version__ = "0.3.2"
 __icon__ = "exteraPlugins/1"
 __app_version__ = ">=13.2.1"
 
 # All numbers come from the ColorOS popup menu as measured in the Iris UI library (480 dpi OnePlus 15).
 PILL_MS = [170, 250, 380]            # the capsule hops to a new row (critically damped, response 0.15 s)
+PILL_INSET_DP = 6                    # equal air around the capsule on all four sides
 PILL_TINT = 0.161                    # capsule fill: 16.1 % white (dark) / black (light)
 PANEL_TINT = 0.095                   # whole menu lights up while a finger is down: 9.5 %
 GLOW_RADIUS_DP = [100, 140, 190]     # the Clock pill glow is 140 dp
@@ -105,6 +106,28 @@ class _SpringInterpolator(dynamic_proxy(TimeInterpolator)):
         value = 1.0 - decay * (math.cos(self.omega_d * x) +
                                (self.zeta * self.omega / self.omega_d) * math.sin(self.omega_d * x))
         return float(value)
+
+
+def _style_gap(plugin, view):
+    """Replace the thick built-in separator band by a one-pixel hairline inset by 20 dp (the ColorOS look)."""
+    if not plugin.active or not plugin.enabled or not plugin.divider_on:
+        return
+    try:
+        dark = True
+        try:
+            dark = bool(Theme.isCurrentThemeDark())
+        except Exception:
+            pass
+        color = _argb(0x30, 255, 255, 255) if dark else _argb(0x26, 0, 0, 0)
+        layers = LayerDrawable(jarray(Drawable)([ColorDrawable(color)]))
+        layers.setLayerHeight(0, 1)
+        layers.setLayerGravity(0, Gravity.CENTER_VERTICAL)
+        layers.setLayerInsetLeft(0, _dp(20))
+        layers.setLayerInsetRight(0, _dp(20))
+        view.setBackground(layers)
+        view.setDividerVisible(False)
+    except Exception:
+        pass
 
 
 class _ItemTouch(dynamic_proxy(View.OnTouchListener)):
@@ -392,13 +415,14 @@ class _MenuFx:
             x = ix - self.origin[0]
             y = iy - self.origin[1]
 
-        # 8 dp in from the side edges like the real menu, a hair of air above and below
-        w = width - _dp(16)
-        h = height - _dp(4)
+        # the same air on all four sides (6 dp), which also keeps the capsule concentric with the rounded menu corners
+        gap = _dp(PILL_INSET_DP)
+        w = width - gap * 2
+        h = height - gap * 2
         if w <= 0 or h <= 0:
             return
-        tx = float(x + _dp(8) - self.rect[0])
-        ty = float(y + _dp(2) - self.rect[1])
+        tx = float(x + gap - self.rect[0])
+        ty = float(y + gap - self.rect[1])
 
         pill = self.pill
         if w != self.pill_w or h != self.pill_h:
@@ -587,6 +611,7 @@ class MenuMotionPlugin(BasePlugin):
         self.pill_on = True
         self.glow_on = True
         self.light_on = True
+        self.divider_on = True
         self.glow_level = 1
         self.pill_ms = PILL_MS[1]
         self.stretch_mul = STRETCH_MUL[2]
@@ -611,6 +636,17 @@ class MenuMotionPlugin(BasePlugin):
                 update_hover is not None, release_hover is not None, cancel_hover is not None)
         )
 
+        gap_name = "org.telegram.ui.ActionBar.ActionBarPopupWindow$GapView"
+        gap_cls = java_class(gap_name)
+        if gap_cls is not None:
+            self.hook_all_constructors(gap_cls, after=self._after_gap)
+            set_color = get_method(gap_name, "setColor", "int")
+            set_visible = get_method(gap_name, "setDividerVisible", "boolean")
+            if set_color is not None:
+                self.hook_method(set_color, after=self._after_gap)
+            if set_visible is not None:
+                self.hook_method(set_visible, after=self._after_gap_visible)
+
         sub_item = java_class("org.telegram.ui.ActionBar.ActionBarMenuSubItem")
         if sub_item is not None:
             hooks = self.hook_all_constructors(sub_item, after=self._after_sub_item)
@@ -631,6 +667,8 @@ class MenuMotionPlugin(BasePlugin):
                    subtext="A round highlight follows your finger from row to row"),
             Selector(key="pill_speed", text="Selector speed", default=1,
                      items=["Fast", "Normal", "Soft"]),
+            Switch(key="divider_on", text="Thin divider", default=True,
+                   subtext="A hairline instead of the thick separator band between menu groups"),
             Switch(key="light_on", text="Menu light", default=True,
                    subtext="The whole menu lights up softly while you touch it"),
             Switch(key="glow_on", text="Finger glow", default=True,
@@ -651,6 +689,7 @@ class MenuMotionPlugin(BasePlugin):
             self.pill_on = bool(self.get_setting("pill_on", True))
             self.glow_on = bool(self.get_setting("glow_on", True))
             self.light_on = bool(self.get_setting("light_on", True))
+            self.divider_on = bool(self.get_setting("divider_on", True))
             self.glow_level = max(0, min(2, int(self.get_setting("glow_level", 1))))
             self.pill_ms = PILL_MS[max(0, min(2, int(self.get_setting("pill_speed", 1))))]
             self.stretch_mul = STRETCH_MUL[max(0, min(3, int(self.get_setting("stretch_level", 2))))]
@@ -723,6 +762,18 @@ class MenuMotionPlugin(BasePlugin):
             fx = self._ctrl(layout, create=False)
             if fx is not None:
                 fx.release(False)
+        except Exception:
+            pass
+
+    # ----- separators -----
+
+    def _after_gap(self, param):
+        _style_gap(self, param.thisObject)
+
+    def _after_gap_visible(self, param):
+        try:
+            if self.active and self.enabled and self.divider_on and bool(param.args[0]):
+                _style_gap(self, param.thisObject)
         except Exception:
             pass
 
