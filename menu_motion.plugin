@@ -1,11 +1,12 @@
 import math
 
-from java import dynamic_proxy, jarray, jint
+from java import dynamic_proxy, jarray, jfloat, jint
 from java.lang import System
 from android.animation import ObjectAnimator, PropertyValuesHolder
 from android.graphics.drawable import GradientDrawable
 from android.view import MotionEvent, View
 from android.view.animation import DecelerateInterpolator, OvershootInterpolator
+from android.widget import FrameLayout
 
 from android_utils import run_on_ui_thread
 from base_plugin import BasePlugin
@@ -21,14 +22,17 @@ __description__ = (
     "a soft glow under the finger and a rubber-band stretch of the menu."
 )
 __author__ = "Claude"
-__version__ = "0.1.0"
+__version__ = "0.2.0"
 __icon__ = "exteraPlugins/1"
 __app_version__ = ">=13.2.1"
 
-PILL_MS = [110, 160, 240]
-GLOW_SIZE_DP = [130, 160, 210]
-GLOW_ALPHA = [0.55, 1.0, 1.0]
-STRETCH_MUL = [0.0, 0.6, 1.0, 1.5]
+PILL_MS = [150, 220, 320]
+GLOW_SIZE_DP = [150, 200, 260]
+GLOW_ALPHA = [0.6, 1.0, 1.0]
+# the popup window leaves 8 dp around the menu shape, so the menu may move at most ~7 dp
+STRETCH_MAX_DP = 7.0
+STRETCH_MUL = [0.0, 0.5, 0.8, 1.0]
+SHAPE_RADIUS_DP = 12
 
 
 def _dp(value):
@@ -54,7 +58,7 @@ class _ItemTouch(dynamic_proxy(View.OnTouchListener)):
 
 
 class _MenuFx:
-    """Overlay effects for one menu layout: selector pill, finger glow and stretch."""
+    """Overlay effects for one menu layout: selector pill, finger glow and whole-menu stretch."""
 
     def __init__(self, plugin, layout):
         self.plugin = plugin
@@ -67,29 +71,56 @@ class _MenuFx:
         except Exception:
             pass
 
+        # host: sits exactly on the menu shape and clips pill and glow to its rounded corners
+        self.host = FrameLayout(context)
+        self.host.setClipChildren(True)
+        host_bg = GradientDrawable()
+        host_bg.setShape(GradientDrawable.RECTANGLE)
+        host_bg.setColor(_argb(1, 0, 0, 0))
+        host_bg.setCornerRadius(float(_dp(SHAPE_RADIUS_DP)))
+        self.host.setBackground(host_bg)
+        self.host.setClipToOutline(True)
+
+        # selector pill: a full capsule with a soft glass fill and a hairline edge
         self.pill = View(context)
         self.pill_bg = GradientDrawable()
         self.pill_bg.setShape(GradientDrawable.RECTANGLE)
-        self.pill_bg.setColor(_argb(0x2E, 255, 255, 255) if dark else _argb(0x1C, 0, 0, 0))
+        self.pill_bg.setOrientation(GradientDrawable.Orientation.TOP_BOTTOM)
+        if dark:
+            self.pill_bg.setColors(jarray(jint)([_argb(0x40, 255, 255, 255), _argb(0x2A, 255, 255, 255)]))
+            self.pill_bg.setStroke(max(1, _dp(1) // 2), _argb(0x38, 255, 255, 255))
+        else:
+            self.pill_bg.setColors(jarray(jint)([_argb(0x26, 0, 0, 0), _argb(0x18, 0, 0, 0)]))
+            self.pill_bg.setStroke(max(1, _dp(1) // 2), _argb(0x24, 0, 0, 0))
+        self.pill_bg.setCornerRadius(float(_dp(999)))
         self.pill.setBackground(self.pill_bg)
         self.pill.setAlpha(0.0)
 
+        # finger glow: an eased multi-stop radial light, no visible disc edge
         self.glow = View(context)
         self.glow_bg = GradientDrawable()
         self.glow_bg.setShape(GradientDrawable.RECTANGLE)
         self.glow_bg.setGradientType(GradientDrawable.RADIAL_GRADIENT)
+        self.glow_bg.setGradientCenter(0.5, 0.5)
+        stops = [0.0, 0.18, 0.38, 0.6, 0.8, 1.0]
         if dark:
-            colors = [_argb(0x4A, 255, 255, 255), _argb(0x00, 255, 255, 255)]
+            alphas = [0x3A, 0x2C, 0x1A, 0x0B, 0x03, 0x00]
+            base = (255, 255, 255)
         else:
-            colors = [_argb(0x26, 0, 0, 0), _argb(0x00, 0, 0, 0)]
-        self.glow_bg.setColors(jarray(jint)(colors))
+            alphas = [0x30, 0x22, 0x14, 0x08, 0x02, 0x00]
+            base = (0, 0, 0)
+        self.glow_bg.setColors(
+            jarray(jint)([_argb(a, base[0], base[1], base[2]) for a in alphas]),
+            jarray(jfloat)(stops),
+        )
         self.glow.setBackground(self.glow_bg)
         self.glow.setAlpha(0.0)
 
-        overlay = layout.getOverlay()
-        overlay.add(self.pill)
-        overlay.add(self.glow)
+        self.host.addView(self.pill, FrameLayout.LayoutParams(1, 1))
+        self.host.addView(self.glow, FrameLayout.LayoutParams(1, 1))
+        layout.getOverlay().add(self.host)
 
+        self.rect = None  # (left, top, right, bottom) of the menu shape inside the layout
         self.pill_w = -1
         self.pill_h = -1
         self.pill_vis = False
@@ -100,6 +131,7 @@ class _MenuFx:
         self.spring = None
         self.origin = None
         self.has_item = False
+        self.cleared = False
 
     # ----- helpers -----
 
@@ -131,29 +163,100 @@ class _MenuFx:
             cur = parent
         return x, y, False
 
+    def _sync_host(self):
+        """Keep the host exactly on the menu shape (layout minus its padding)."""
+        layout = self.layout
+        w = layout.getWidth()
+        h = layout.getHeight()
+        left = layout.getPaddingLeft()
+        top = layout.getPaddingTop()
+        right = w - layout.getPaddingRight()
+        bottom = h - layout.getPaddingBottom()
+        if right - left <= 0 or bottom - top <= 0:
+            return False
+        rect = (left, top, right, bottom)
+        if rect != self.rect:
+            self.rect = rect
+            host = self.host
+            host.measure(
+                View.MeasureSpec.makeMeasureSpec(right - left, View.MeasureSpec.EXACTLY),
+                View.MeasureSpec.makeMeasureSpec(bottom - top, View.MeasureSpec.EXACTLY),
+            )
+            host.layout(left, top, right, bottom)
+        return True
+
+    def _relayout_children(self):
+        host = self.host
+        host.measure(
+            View.MeasureSpec.makeMeasureSpec(self.rect[2] - self.rect[0], View.MeasureSpec.EXACTLY),
+            View.MeasureSpec.makeMeasureSpec(self.rect[3] - self.rect[1], View.MeasureSpec.EXACTLY),
+        )
+        host.layout(self.rect[0], self.rect[1], self.rect[2], self.rect[3])
+
+    def _hit(self, raw_x, raw_y):
+        """Menu row under (or closest to) the finger, or None when the finger is away from the menu."""
+        layout = self.layout
+        sub_cls = self.plugin.sub_cls
+        try:
+            count = layout.getItemsCount()
+        except Exception:
+            return None
+        margin = _dp(28)
+        ox, oy = self.origin
+        fx = raw_x - ox
+        if fx < -margin or fx > layout.getWidth() + margin:
+            return None
+        best = None
+        best_d = 1e9
+        for i in range(count):
+            child = layout.getItemAt(i)
+            if child is None or child.getVisibility() != View.VISIBLE or child.getHeight() <= 0:
+                continue
+            if sub_cls is None or not sub_cls.isInstance(child):
+                continue
+            _, sy = self._screen_origin(child)
+            top = sy
+            bottom = sy + child.getHeight()
+            d = 0.0 if top <= raw_y <= bottom else min(abs(raw_y - top), abs(raw_y - bottom))
+            if d < best_d:
+                best_d = d
+                best = child
+        if best is None or best_d > margin:
+            return None
+        return best
+
     # ----- gesture -----
 
-    def update(self, item, raw_x, raw_y):
+    def update(self, raw_x, raw_y, item, use_hit):
         plugin = self.plugin
         layout = self.layout
         if self.origin is None:
             plugin.load_settings()
-            self.origin = self._screen_origin(layout)
             if self.spring is not None:
                 self.spring.cancel()
                 self.spring = None
+            self._reset_transform()
+            self.origin = self._screen_origin(layout)
+            self._clear_item_backgrounds()
+        if not self._sync_host():
+            return
+
+        if use_hit:
+            item = self._hit(raw_x, raw_y)
 
         self.has_item = item is not None
         fx = raw_x - self.origin[0]
         fy = raw_y - self.origin[1]
 
-        if item is not None and plugin.pill_on:
-            self._move_pill(item)
-        elif item is None:
-            self._hide_pill()
+        if plugin.pill_on:
+            if item is not None:
+                self._move_pill(item)
+            else:
+                self._hide_pill()
 
         if plugin.glow_on:
-            inside = 0 <= fx <= layout.getWidth() and 0 <= fy <= layout.getHeight()
+            m = _dp(30)
+            inside = -m <= fx <= layout.getWidth() + m and -m <= fy <= layout.getHeight() + m
             self._move_glow(fx, fy, inside)
 
         if plugin.stretch_mul > 0:
@@ -172,6 +275,20 @@ class _MenuFx:
             else:
                 self._spring_back()
 
+    def _clear_item_backgrounds(self):
+        # the built-in press highlight would sit under our selector, so the pill replaces it
+        if self.cleared or not self.plugin.pill_on:
+            return
+        self.cleared = True
+        sub_cls = self.plugin.sub_cls
+        try:
+            for i in range(self.layout.getItemsCount()):
+                child = self.layout.getItemAt(i)
+                if child is not None and sub_cls is not None and sub_cls.isInstance(child):
+                    child.setBackground(None)
+        except Exception:
+            pass
+
     # ----- pill -----
 
     def _move_pill(self, item):
@@ -187,38 +304,47 @@ class _MenuFx:
             y = iy - self.origin[1]
 
         w = width - _dp(12)
-        h = height - _dp(6)
+        h = height - _dp(8)
         if w <= 0 or h <= 0:
             return
-        tx = float(x + _dp(6))
-        ty = float(y + _dp(3))
+        # coordinates relative to the host, which starts at the menu shape
+        tx = float(x + _dp(6) - self.rect[0])
+        ty = float(y + _dp(4) - self.rect[1])
 
+        pill = self.pill
         if w != self.pill_w or h != self.pill_h:
-            self.pill.layout(0, 0, w, h)
+            lp = pill.getLayoutParams()
+            lp.width = w
+            lp.height = h
+            pill.setLayoutParams(lp)
             self.pill_w = w
             self.pill_h = h
-            self.pill_bg.setCornerRadius(float(min(_dp(14), h / 2.0)))
+            self._relayout_children()
+            pill.setPivotX(w / 2.0)
+            pill.setPivotY(h / 2.0)
 
         key = item.hashCode()
-        pill = self.pill
         if not self.pill_vis:
             pill.animate().cancel()
             pill.setTranslationX(tx)
             pill.setTranslationY(ty)
+            pill.setScaleX(0.94)
+            pill.setScaleY(0.9)
             pill.setAlpha(0.0)
-            pill.animate().alpha(1.0).setDuration(110).setInterpolator(DecelerateInterpolator()).start()
+            pill.animate().alpha(1.0).scaleX(1.0).scaleY(1.0).setDuration(plugin.pill_ms) \
+                .setInterpolator(OvershootInterpolator(1.4)).start()
             self.pill_vis = True
             self.pill_key = key
         elif key != self.pill_key:
             pill.animate().cancel()
-            pill.animate().translationX(tx).translationY(ty).alpha(1.0) \
-                .setDuration(plugin.pill_ms).setInterpolator(DecelerateInterpolator(1.6)).start()
+            pill.animate().translationX(tx).translationY(ty).alpha(1.0).scaleX(1.0).scaleY(1.0) \
+                .setDuration(plugin.pill_ms).setInterpolator(OvershootInterpolator(1.1)).start()
             self.pill_key = key
 
     def _hide_pill(self):
         if self.pill_vis:
             self.pill.animate().cancel()
-            self.pill.animate().alpha(0.0).setDuration(150).setInterpolator(DecelerateInterpolator()).start()
+            self.pill.animate().alpha(0.0).setDuration(170).setInterpolator(DecelerateInterpolator()).start()
             self.pill_vis = False
             self.pill_key = None
 
@@ -228,8 +354,12 @@ class _MenuFx:
         size = _dp(GLOW_SIZE_DP[self.plugin.glow_level])
         if size != self.glow_size:
             self.glow_size = size
-            self.glow.layout(0, 0, size, size)
+            lp = self.glow.getLayoutParams()
+            lp.width = size
+            lp.height = size
+            self.glow.setLayoutParams(lp)
             self.glow_bg.setGradientRadius(float(size / 2.0))
+            self._relayout_children()
 
     def _move_glow(self, fx, fy, show):
         glow = self.glow
@@ -238,59 +368,73 @@ class _MenuFx:
             return
         self._ensure_glow_size()
         half = self.glow_size / 2.0
+        gx = float(fx - self.rect[0] - half)
+        gy = float(fy - self.rect[1] - half)
         if not self.glow_vis:
             glow.animate().cancel()
-            glow.setTranslationX(float(fx - half))
-            glow.setTranslationY(float(fy - half))
+            glow.setTranslationX(gx)
+            glow.setTranslationY(gy)
             glow.setAlpha(0.0)
-            glow.animate().alpha(GLOW_ALPHA[self.plugin.glow_level]).setDuration(120) \
+            glow.animate().alpha(GLOW_ALPHA[self.plugin.glow_level]).setDuration(200) \
                 .setInterpolator(DecelerateInterpolator()).start()
             self.glow_vis = True
         else:
-            glow.setTranslationX(float(fx - half))
-            glow.setTranslationY(float(fy - half))
+            glow.setTranslationX(gx)
+            glow.setTranslationY(gy)
 
     def _hide_glow(self):
         if self.glow_vis:
             self.glow.animate().cancel()
-            self.glow.animate().alpha(0.0).setDuration(180).setInterpolator(DecelerateInterpolator()).start()
+            self.glow.animate().alpha(0.0).setDuration(260).setInterpolator(DecelerateInterpolator()).start()
             self.glow_vis = False
 
-    # ----- stretch -----
+    # ----- stretch: the whole menu leans toward the finger in every direction -----
+
+    @staticmethod
+    def _gain(p):
+        """0..1: gentle while the finger is inside the menu, saturating when it is pulled outside."""
+        a = abs(p)
+        if a <= 1.0:
+            return 0.5 * a
+        return 0.5 + 0.5 * (1.0 - math.exp(-(a - 1.0) * 2.2))
 
     def _stretch(self, fx, fy):
         layout = self.layout
         mul = self.plugin.stretch_mul
-        width = layout.getWidth()
-        height = layout.getHeight()
-        if width <= 0 or height <= 0:
+        left, top, right, bottom = self.rect
+        sw = float(right - left)
+        sh = float(bottom - top)
+        if sw <= 0 or sh <= 0:
             return
 
-        half_h = height / 2.0
-        half_w = width / 2.0
-        dy = fy - half_h
-        dx = fx - half_w
-        n = max(-1.0, min(1.0, dy / half_h))
+        amp = _dp(STRETCH_MAX_DP) * mul
+        px = (fx - (left + right) / 2.0) / (sw / 2.0)
+        py = (fy - (top + bottom) / 2.0) / (sh / 2.0)
+        sgn_x = 1.0 if px >= 0 else -1.0
+        sgn_y = 1.0 if py >= 0 else -1.0
+        ax = amp * self._gain(px)
+        ay = amp * self._gain(py)
 
-        over_y = max(0.0, abs(dy) - half_h)
-        over_x = max(0.0, abs(dx) - half_w)
-        rub_y = _dp(16) * (1.0 - math.exp(-over_y / _dp(90)))
-        rub_x = _dp(10) * (1.0 - math.exp(-over_x / _dp(90)))
-        sign_y = 1.0 if dy >= 0 else -1.0
-        sign_x = 1.0 if dx >= 0 else -1.0
+        # near edge moves out by ax (45% shift of the whole menu + 55% stretch), far edge stays or follows slightly
+        tx = sgn_x * ax * 0.45
+        ty = sgn_y * ay * 0.45
+        sx = 1.0 + (ax * 0.55) / sw
+        sy = 1.0 + (ay * 0.55) / sh
 
-        ty = (n * _dp(2.5) + sign_y * rub_y) * mul
-        tx = sign_x * rub_x * mul
-        sy = 1.0 + (abs(n) * 0.006 + rub_y / height * 0.9) * mul
-        sx = 1.0 - (abs(n) * 0.002 + rub_y / height * 0.25) * mul
-
-        layout.setPivotX(float(half_w))
-        layout.setPivotY(0.0 if dy >= 0 else float(height))
+        layout.setPivotX(float(left if sgn_x > 0 else right))
+        layout.setPivotY(float(top if sgn_y > 0 else bottom))
         layout.setTranslationX(float(tx))
         layout.setTranslationY(float(ty))
         layout.setScaleX(float(sx))
         layout.setScaleY(float(sy))
         self.stretching = True
+
+    def _reset_transform(self):
+        layout = self.layout
+        layout.setTranslationX(0.0)
+        layout.setTranslationY(0.0)
+        layout.setScaleX(1.0)
+        layout.setScaleY(1.0)
 
     def _spring_back_if_alive(self):
         try:
@@ -310,8 +454,8 @@ class _MenuFx:
             PropertyValuesHolder.ofFloat("scaleX", layout.getScaleX(), 1.0),
             PropertyValuesHolder.ofFloat("scaleY", layout.getScaleY(), 1.0),
         )
-        anim.setDuration(430)
-        anim.setInterpolator(OvershootInterpolator(2.2))
+        anim.setDuration(520)
+        anim.setInterpolator(OvershootInterpolator(3.0))
         anim.start()
         self.spring = anim
 
@@ -319,13 +463,8 @@ class _MenuFx:
         try:
             if self.spring is not None:
                 self.spring.cancel()
-            overlay = self.layout.getOverlay()
-            overlay.remove(self.pill)
-            overlay.remove(self.glow)
-            self.layout.setTranslationX(0.0)
-            self.layout.setTranslationY(0.0)
-            self.layout.setScaleX(1.0)
-            self.layout.setScaleY(1.0)
+            self.layout.getOverlay().remove(self.host)
+            self._reset_transform()
         except Exception:
             pass
 
@@ -343,6 +482,7 @@ class MenuMotionPlugin(BasePlugin):
         self.load_settings()
 
         self.layout_cls = java_class("org.telegram.ui.ActionBar.ActionBarPopupWindow$ActionBarPopupWindowLayout")
+        self.sub_cls = java_class("org.telegram.ui.ActionBar.ActionBarMenuSubItem")
         self.touch = _ItemTouch(self)
 
         item_options = "org.telegram.ui.Components.ItemOptions"
@@ -377,7 +517,7 @@ class MenuMotionPlugin(BasePlugin):
             Switch(key="enabled", text="Enable", default=True,
                    subtext="Applies to the next menu you open"),
             Switch(key="pill_on", text="Sliding selector", default=True,
-                   subtext="A highlight pill glides between the menu rows"),
+                   subtext="A round highlight follows your finger from row to row"),
             Selector(key="pill_speed", text="Selector speed", default=1,
                      items=["Fast", "Normal", "Soft"]),
             Switch(key="glow_on", text="Finger glow", default=True,
@@ -386,8 +526,8 @@ class MenuMotionPlugin(BasePlugin):
                      items=["Low", "Normal", "High"]),
             Selector(key="stretch_level", text="Menu stretch", default=2,
                      items=["Off", "Low", "Normal", "High"]),
-            Divider(text="The selector and glow work for menus you open with a long press and slide over, "
-                         "and for any menu row you press. Stretch reacts when you drag toward or past the menu edge."),
+            Divider(text="Works for menus you open with a long press and slide over, and for any menu you tap "
+                         "and then slide over. The whole menu leans toward your finger in every direction."),
         ]
 
     # ----- settings -----
@@ -446,7 +586,7 @@ class MenuMotionPlugin(BasePlugin):
             if layout is None:
                 return
             hovered = get_private_field(options, "hoveredItem")
-            self._ctrl(layout).update(hovered, int(param.args[0]), int(param.args[1]))
+            self._ctrl(layout).update(int(param.args[0]), int(param.args[1]), hovered, False)
         except Exception:
             pass
 
@@ -487,7 +627,7 @@ class MenuMotionPlugin(BasePlugin):
         if action == MotionEvent.ACTION_DOWN or action == MotionEvent.ACTION_MOVE:
             layout = self._find_layout(view)
             if layout is not None:
-                self._ctrl(layout).update(view, event.getRawX(), event.getRawY())
+                self._ctrl(layout).update(event.getRawX(), event.getRawY(), None, True)
         elif action == MotionEvent.ACTION_UP or action == MotionEvent.ACTION_CANCEL:
             layout = self._find_layout(view)
             if layout is None:

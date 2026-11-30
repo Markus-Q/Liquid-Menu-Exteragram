@@ -2,9 +2,9 @@
 
 A plugin for exteraGram 13.2.x that adds finger-following motion to popup menus:
 
-- **Sliding selector**: a highlight pill glides between the menu rows.
+- **Sliding selector**: a round highlight follows your finger from row to row.
 - **Finger glow**: a soft light under your finger.
-- **Menu stretch**: the menu stretches toward your finger and springs back when you let go.
+- **Menu stretch**: the whole menu leans toward your finger in every direction and springs back.
 
 The plugin is plain Python. It uses no network and no file access.
 
@@ -29,7 +29,7 @@ stretch strength. Changes apply to the next menu you open.
 
 - Selector and glow work for menus you open with a long press and then slide over (for example in the
   chat list), and for any menu row you press.
-- Version 0.1.0 is untested on a device. Please report errors together with the plugin log.
+- Version 0.2.0 is untested on a device. Please report errors together with the plugin log.
 
 ## Updating (for the repo owner)
 

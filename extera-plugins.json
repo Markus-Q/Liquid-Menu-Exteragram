@@ -6,14 +6,14 @@
     {
       "id": "menu_motion",
       "name": "Menu Motion",
-      "version": "0.1.0",
+      "version": "0.2.0",
       "description": "Sliding selector, finger glow and stretch for popup menus.",
       "author": "Claude",
       "icon": "exteraPlugins/1",
       "app_version": ">=13.2.1",
       "file": "menu_motion.plugin",
-      "sha256": "d144be24ec9a0ee2bd47cd27232c09a30bbd5b6beebf14570b0debaa1438c1df",
-      "size": 17555
+      "sha256": "98d6fcd2b1571fc88b04646dde01cce79f2ad066c335a3b1b4e1c5727e5569d2",
+      "size": 23362
     }
   ]
 }
