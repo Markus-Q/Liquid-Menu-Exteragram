@@ -2,10 +2,10 @@ import math
 
 from java import dynamic_proxy, jarray, jfloat, jint
 from java.lang import System
-from android.animation import ObjectAnimator, PropertyValuesHolder
+from android.animation import ObjectAnimator, PropertyValuesHolder, TimeInterpolator
 from android.graphics.drawable import GradientDrawable
 from android.view import MotionEvent, View
-from android.view.animation import DecelerateInterpolator, OvershootInterpolator
+from android.view.animation import DecelerateInterpolator
 from android.widget import FrameLayout
 
 from android_utils import run_on_ui_thread
@@ -22,16 +22,25 @@ __description__ = (
     "a soft glow under the finger and a rubber-band stretch of the menu."
 )
 __author__ = "Claude"
-__version__ = "0.2.0"
+__version__ = "0.3.0"
 __icon__ = "exteraPlugins/1"
 __app_version__ = ">=13.2.1"
 
-PILL_MS = [150, 220, 320]
-GLOW_SIZE_DP = [150, 200, 260]
-GLOW_ALPHA = [0.6, 1.0, 1.0]
-# the popup window leaves 8 dp around the menu shape, so the menu may move at most ~7 dp
-STRETCH_MAX_DP = 7.0
-STRETCH_MUL = [0.0, 0.5, 0.8, 1.0]
+# All numbers come from the ColorOS popup menu as measured in the Iris UI library (480 dpi OnePlus 15).
+PILL_MS = [170, 250, 380]            # the capsule hops to a new row (critically damped, response 0.15 s)
+PILL_TINT = 0.161                    # capsule fill: 16.1 % white (dark) / black (light)
+PANEL_TINT = 0.095                   # whole menu lights up while a finger is down: 9.5 %
+GLOW_RADIUS_DP = [100, 140, 190]     # the Clock pill glow is 140 dp
+GLOW_PEAK = [0.10, 0.135, 0.19]      # 13.5 % at the finger
+GLOW_STOPS = [0.0, 0.25, 0.5, 0.7, 1.0]
+GLOW_FALLOFF = [1.0, 0.815, 0.45, 0.21, 0.0]
+STRETCH_MUL = [0.0, 0.6, 1.0, 1.6]
+MAX_TRAVEL_DP = 28.0                 # rubber band maximum of the real panel
+RUBBER_RATIO = 0.05                  # the panel follows 5 % of the finger offset
+DEFORM_RATIO = 0.55
+DEFORM_REACH_DP = 150.0
+DEAD_ZONE_PX = 5.0
+EDGE_LIMIT_DP = 7.5                  # the popup window leaves 8 dp around the menu, more would be cut off
 SHAPE_RADIUS_DP = 12
 
 
@@ -42,6 +51,59 @@ def _dp(value):
 def _argb(a, r, g, b):
     value = (a << 24) | (r << 16) | (g << 8) | b
     return value - (1 << 32) if value >= (1 << 31) else value
+
+
+def _rubber(x, ratio, maximum):
+    if maximum <= 0:
+        return 0.0
+    return math.copysign(maximum * (1.0 - 1.0 / (abs(x) * ratio / maximum + 1.0)), x)
+
+
+def _max_deform(width, height):
+    area = width * height
+    if area <= 38416:
+        return 1.2
+    long_side = max(width, height)
+    short_side = max(1.0, min(width, height))
+    reduction = min(1.0, 0.35 * math.log(area / 38416.0) + 0.015 * (long_side / short_side - 1.0))
+    return max(1.03, 1.2 + (1.03 - 1.2) * reduction)
+
+
+def _deform(dx, dy, width, height, density):
+    """Area-preserving stretch along the drag, squeeze across it (ColorOS rubber band)."""
+    adx = abs(dx)
+    ady = abs(dy)
+    if adx + ady <= 0:
+        return 1.0, 1.0
+    reach = DEFORM_REACH_DP * density
+    headroom = _max_deform(width, height) - 1.0
+
+    def growth(offset):
+        return 1.0 + headroom * (_rubber(offset, DEFORM_RATIO, reach) / reach)
+
+    share = adx / (adx + ady)
+    stretch = share * math.log(growth(adx)) - (1.0 - share) * math.log(growth(ady))
+    return math.exp(stretch), math.exp(-stretch)
+
+
+class _SpringInterpolator(dynamic_proxy(TimeInterpolator)):
+    """Underdamped spring from 0 to 1 (bounce 0.65, response 0.45 s): the hand-up spring of ColorOS."""
+
+    def __init__(self, bounce=0.65, duration=0.45, total=0.95):
+        super().__init__()
+        self.zeta = 1.0 - bounce
+        self.omega = 2.0 * math.pi / duration
+        self.omega_d = self.omega * math.sqrt(max(1e-4, 1.0 - self.zeta * self.zeta))
+        self.total = total
+
+    def getInterpolation(self, t):
+        if t >= 1.0:
+            return 1.0
+        x = t * self.total
+        decay = math.exp(-self.zeta * self.omega * x)
+        value = 1.0 - decay * (math.cos(self.omega_d * x) +
+                               (self.zeta * self.omega / self.omega_d) * math.sin(self.omega_d * x))
+        return float(value)
 
 
 class _ItemTouch(dynamic_proxy(View.OnTouchListener)):
@@ -58,7 +120,7 @@ class _ItemTouch(dynamic_proxy(View.OnTouchListener)):
 
 
 class _MenuFx:
-    """Overlay effects for one menu layout: selector pill, finger glow and whole-menu stretch."""
+    """Overlay effects for one menu layout: panel light, selector capsule, finger glow and drag stretch."""
 
     def __init__(self, plugin, layout):
         self.plugin = plugin
@@ -70,8 +132,10 @@ class _MenuFx:
             dark = bool(Theme.isCurrentThemeDark())
         except Exception:
             pass
+        self.dark = dark
+        self.tint = (255, 255, 255) if dark else (0, 0, 0)
 
-        # host: sits exactly on the menu shape and clips pill and glow to its rounded corners
+        # host: sits exactly on the menu shape and clips everything to its rounded corners
         self.host = FrameLayout(context)
         self.host.setClipChildren(True)
         host_bg = GradientDrawable()
@@ -81,41 +145,31 @@ class _MenuFx:
         self.host.setBackground(host_bg)
         self.host.setClipToOutline(True)
 
-        # selector pill: a full capsule with a soft glass fill and a hairline edge
+        # whole-menu light while a finger is down
+        self.light = View(context)
+        self.light.setBackgroundColor(_argb(int(round(255 * PANEL_TINT)), *self.tint))
+        self.light.setAlpha(0.0)
+
+        # selector: a full capsule, 16.1 % tint
         self.pill = View(context)
         self.pill_bg = GradientDrawable()
         self.pill_bg.setShape(GradientDrawable.RECTANGLE)
-        self.pill_bg.setOrientation(GradientDrawable.Orientation.TOP_BOTTOM)
-        if dark:
-            self.pill_bg.setColors(jarray(jint)([_argb(0x40, 255, 255, 255), _argb(0x2A, 255, 255, 255)]))
-            self.pill_bg.setStroke(max(1, _dp(1) // 2), _argb(0x38, 255, 255, 255))
-        else:
-            self.pill_bg.setColors(jarray(jint)([_argb(0x26, 0, 0, 0), _argb(0x18, 0, 0, 0)]))
-            self.pill_bg.setStroke(max(1, _dp(1) // 2), _argb(0x24, 0, 0, 0))
+        self.pill_bg.setColor(_argb(int(round(255 * PILL_TINT)), *self.tint))
         self.pill_bg.setCornerRadius(float(_dp(999)))
         self.pill.setBackground(self.pill_bg)
         self.pill.setAlpha(0.0)
 
-        # finger glow: an eased multi-stop radial light, no visible disc edge
+        # finger glow: the gaussian-like profile measured on the Clock pill
         self.glow = View(context)
         self.glow_bg = GradientDrawable()
         self.glow_bg.setShape(GradientDrawable.RECTANGLE)
         self.glow_bg.setGradientType(GradientDrawable.RADIAL_GRADIENT)
         self.glow_bg.setGradientCenter(0.5, 0.5)
-        stops = [0.0, 0.18, 0.38, 0.6, 0.8, 1.0]
-        if dark:
-            alphas = [0x3A, 0x2C, 0x1A, 0x0B, 0x03, 0x00]
-            base = (255, 255, 255)
-        else:
-            alphas = [0x30, 0x22, 0x14, 0x08, 0x02, 0x00]
-            base = (0, 0, 0)
-        self.glow_bg.setColors(
-            jarray(jint)([_argb(a, base[0], base[1], base[2]) for a in alphas]),
-            jarray(jfloat)(stops),
-        )
         self.glow.setBackground(self.glow_bg)
         self.glow.setAlpha(0.0)
+        self.glow_level = -1
 
+        self.host.addView(self.light, FrameLayout.LayoutParams(-1, -1))
         self.host.addView(self.pill, FrameLayout.LayoutParams(1, 1))
         self.host.addView(self.glow, FrameLayout.LayoutParams(1, 1))
         layout.getOverlay().add(self.host)
@@ -127,9 +181,11 @@ class _MenuFx:
         self.pill_key = None
         self.glow_vis = False
         self.glow_size = 0
+        self.light_vis = False
         self.stretching = False
         self.spring = None
         self.origin = None
+        self.down = None
         self.has_item = False
         self.cleared = False
 
@@ -163,6 +219,14 @@ class _MenuFx:
             cur = parent
         return x, y, False
 
+    def _relayout_host(self):
+        left, top, right, bottom = self.rect
+        self.host.measure(
+            View.MeasureSpec.makeMeasureSpec(right - left, View.MeasureSpec.EXACTLY),
+            View.MeasureSpec.makeMeasureSpec(bottom - top, View.MeasureSpec.EXACTLY),
+        )
+        self.host.layout(left, top, right, bottom)
+
     def _sync_host(self):
         """Keep the host exactly on the menu shape (layout minus its padding)."""
         layout = self.layout
@@ -177,21 +241,8 @@ class _MenuFx:
         rect = (left, top, right, bottom)
         if rect != self.rect:
             self.rect = rect
-            host = self.host
-            host.measure(
-                View.MeasureSpec.makeMeasureSpec(right - left, View.MeasureSpec.EXACTLY),
-                View.MeasureSpec.makeMeasureSpec(bottom - top, View.MeasureSpec.EXACTLY),
-            )
-            host.layout(left, top, right, bottom)
+            self._relayout_host()
         return True
-
-    def _relayout_children(self):
-        host = self.host
-        host.measure(
-            View.MeasureSpec.makeMeasureSpec(self.rect[2] - self.rect[0], View.MeasureSpec.EXACTLY),
-            View.MeasureSpec.makeMeasureSpec(self.rect[3] - self.rect[1], View.MeasureSpec.EXACTLY),
-        )
-        host.layout(self.rect[0], self.rect[1], self.rect[2], self.rect[3])
 
     def _hit(self, raw_x, raw_y):
         """Menu row under (or closest to) the finger, or None when the finger is away from the menu."""
@@ -202,8 +253,7 @@ class _MenuFx:
         except Exception:
             return None
         margin = _dp(28)
-        ox, oy = self.origin
-        fx = raw_x - ox
+        fx = raw_x - self.origin[0]
         if fx < -margin or fx > layout.getWidth() + margin:
             return None
         best = None
@@ -237,6 +287,7 @@ class _MenuFx:
                 self.spring = None
             self._reset_transform()
             self.origin = self._screen_origin(layout)
+            self.down = (float(raw_x), float(raw_y))
             self._clear_item_backgrounds()
         if not self._sync_host():
             return
@@ -247,6 +298,11 @@ class _MenuFx:
         self.has_item = item is not None
         fx = raw_x - self.origin[0]
         fy = raw_y - self.origin[1]
+        m = _dp(30)
+        inside = -m <= fx <= layout.getWidth() + m and -m <= fy <= layout.getHeight() + m
+
+        if plugin.light_on:
+            self._set_light(inside)
 
         if plugin.pill_on:
             if item is not None:
@@ -255,17 +311,17 @@ class _MenuFx:
                 self._hide_pill()
 
         if plugin.glow_on:
-            m = _dp(30)
-            inside = -m <= fx <= layout.getWidth() + m and -m <= fy <= layout.getHeight() + m
             self._move_glow(fx, fy, inside)
 
         if plugin.stretch_mul > 0:
-            self._stretch(fx, fy)
+            self._stretch(raw_x, raw_y)
 
     def release(self, clicked):
         self._hide_pill()
         self._hide_glow()
+        self._set_light(False)
         self.origin = None
+        self.down = None
         self.has_item = False
         if self.stretching:
             self.stretching = False
@@ -276,7 +332,7 @@ class _MenuFx:
                 self._spring_back()
 
     def _clear_item_backgrounds(self):
-        # the built-in press highlight would sit under our selector, so the pill replaces it
+        # the built-in press highlight would sit under our selector, so the capsule replaces it
         if self.cleared or not self.plugin.pill_on:
             return
         self.cleared = True
@@ -289,7 +345,17 @@ class _MenuFx:
         except Exception:
             pass
 
-    # ----- pill -----
+    # ----- panel light -----
+
+    def _set_light(self, on):
+        if on == self.light_vis:
+            return
+        self.light_vis = on
+        self.light.animate().cancel()
+        self.light.animate().alpha(1.0 if on else 0.0).setDuration(190 if on else 230) \
+            .setInterpolator(DecelerateInterpolator()).start()
+
+    # ----- selector capsule -----
 
     def _move_pill(self, item):
         plugin = self.plugin
@@ -303,13 +369,13 @@ class _MenuFx:
             x = ix - self.origin[0]
             y = iy - self.origin[1]
 
-        w = width - _dp(12)
-        h = height - _dp(8)
+        # 8 dp in from the side edges like the real menu, a hair of air above and below
+        w = width - _dp(16)
+        h = height - _dp(4)
         if w <= 0 or h <= 0:
             return
-        # coordinates relative to the host, which starts at the menu shape
-        tx = float(x + _dp(6) - self.rect[0])
-        ty = float(y + _dp(4) - self.rect[1])
+        tx = float(x + _dp(8) - self.rect[0])
+        ty = float(y + _dp(2) - self.rect[1])
 
         pill = self.pill
         if w != self.pill_w or h != self.pill_h:
@@ -319,26 +385,20 @@ class _MenuFx:
             pill.setLayoutParams(lp)
             self.pill_w = w
             self.pill_h = h
-            self._relayout_children()
-            pill.setPivotX(w / 2.0)
-            pill.setPivotY(h / 2.0)
+            self._relayout_host()
 
         key = item.hashCode()
         if not self.pill_vis:
             pill.animate().cancel()
             pill.setTranslationX(tx)
             pill.setTranslationY(ty)
-            pill.setScaleX(0.94)
-            pill.setScaleY(0.9)
-            pill.setAlpha(0.0)
-            pill.animate().alpha(1.0).scaleX(1.0).scaleY(1.0).setDuration(plugin.pill_ms) \
-                .setInterpolator(OvershootInterpolator(1.4)).start()
+            pill.animate().alpha(1.0).setDuration(300).setInterpolator(DecelerateInterpolator()).start()
             self.pill_vis = True
             self.pill_key = key
         elif key != self.pill_key:
             pill.animate().cancel()
-            pill.animate().translationX(tx).translationY(ty).alpha(1.0).scaleX(1.0).scaleY(1.0) \
-                .setDuration(plugin.pill_ms).setInterpolator(OvershootInterpolator(1.1)).start()
+            pill.animate().translationX(tx).translationY(ty).alpha(1.0) \
+                .setDuration(plugin.pill_ms).setInterpolator(DecelerateInterpolator(2.2)).start()
             self.pill_key = key
 
     def _hide_pill(self):
@@ -350,23 +410,29 @@ class _MenuFx:
 
     # ----- glow -----
 
-    def _ensure_glow_size(self):
-        size = _dp(GLOW_SIZE_DP[self.plugin.glow_level])
-        if size != self.glow_size:
-            self.glow_size = size
-            lp = self.glow.getLayoutParams()
-            lp.width = size
-            lp.height = size
-            self.glow.setLayoutParams(lp)
-            self.glow_bg.setGradientRadius(float(size / 2.0))
-            self._relayout_children()
+    def _ensure_glow(self):
+        level = self.plugin.glow_level
+        if level == self.glow_level:
+            return
+        self.glow_level = level
+        size = _dp(GLOW_RADIUS_DP[level]) * 2
+        peak = GLOW_PEAK[level] * (1.0 if self.dark else 0.7)
+        colors = [_argb(int(round(255 * peak * f)), *self.tint) for f in GLOW_FALLOFF]
+        self.glow_bg.setColors(jarray(jint)(colors), jarray(jfloat)(GLOW_STOPS))
+        self.glow_bg.setGradientRadius(float(size / 2.0))
+        self.glow_size = size
+        lp = self.glow.getLayoutParams()
+        lp.width = size
+        lp.height = size
+        self.glow.setLayoutParams(lp)
+        self._relayout_host()
 
     def _move_glow(self, fx, fy, show):
         glow = self.glow
         if not show:
             self._hide_glow()
             return
-        self._ensure_glow_size()
+        self._ensure_glow()
         half = self.glow_size / 2.0
         gx = float(fx - self.rect[0] - half)
         gy = float(fy - self.rect[1] - half)
@@ -375,8 +441,7 @@ class _MenuFx:
             glow.setTranslationX(gx)
             glow.setTranslationY(gy)
             glow.setAlpha(0.0)
-            glow.animate().alpha(GLOW_ALPHA[self.plugin.glow_level]).setDuration(200) \
-                .setInterpolator(DecelerateInterpolator()).start()
+            glow.animate().alpha(1.0).setDuration(110).setInterpolator(DecelerateInterpolator()).start()
             self.glow_vis = True
         else:
             glow.setTranslationX(gx)
@@ -385,44 +450,47 @@ class _MenuFx:
     def _hide_glow(self):
         if self.glow_vis:
             self.glow.animate().cancel()
-            self.glow.animate().alpha(0.0).setDuration(260).setInterpolator(DecelerateInterpolator()).start()
+            self.glow.animate().alpha(0.0).setDuration(480).setInterpolator(DecelerateInterpolator()).start()
             self.glow_vis = False
 
-    # ----- stretch: the whole menu leans toward the finger in every direction -----
+    # ----- drag stretch: the whole panel follows the finger like a ColorOS glass element -----
 
-    @staticmethod
-    def _gain(p):
-        """0..1: gentle while the finger is inside the menu, saturating when it is pulled outside."""
-        a = abs(p)
-        if a <= 1.0:
-            return 0.5 * a
-        return 0.5 + 0.5 * (1.0 - math.exp(-(a - 1.0) * 2.2))
-
-    def _stretch(self, fx, fy):
+    def _stretch(self, raw_x, raw_y):
         layout = self.layout
         mul = self.plugin.stretch_mul
         left, top, right, bottom = self.rect
         sw = float(right - left)
         sh = float(bottom - top)
-        if sw <= 0 or sh <= 0:
+        if sw <= 0 or sh <= 0 or self.down is None:
+            return
+        dx = raw_x - self.down[0]
+        dy = raw_y - self.down[1]
+        if abs(dx) < DEAD_ZONE_PX and abs(dy) < DEAD_ZONE_PX:
             return
 
-        amp = _dp(STRETCH_MAX_DP) * mul
-        px = (fx - (left + right) / 2.0) / (sw / 2.0)
-        py = (fy - (top + bottom) / 2.0) / (sh / 2.0)
-        sgn_x = 1.0 if px >= 0 else -1.0
-        sgn_y = 1.0 if py >= 0 else -1.0
-        ax = amp * self._gain(px)
-        ay = amp * self._gain(py)
+        density = float(AndroidUtilities.density)
+        travel = MAX_TRAVEL_DP * density
+        tx = _rubber(dx, RUBBER_RATIO, travel) * mul
+        ty = _rubber(dy, RUBBER_RATIO, travel) * mul
+        sx, sy = _deform(dx, dy, sw, sh, density)
+        sx = 1.0 + (sx - 1.0) * mul
+        sy = 1.0 + (sy - 1.0) * mul
 
-        # near edge moves out by ax (45% shift of the whole menu + 55% stretch), far edge stays or follows slightly
-        tx = sgn_x * ax * 0.45
-        ty = sgn_y * ay * 0.45
-        sx = 1.0 + (ax * 0.55) / sw
-        sy = 1.0 + (ay * 0.55) / sh
+        # never push the shape past the 8 dp of window around it, or its edge would be cut off
+        limit = _dp(EDGE_LIMIT_DP)
+        out_x = abs(tx) + max(0.0, sx - 1.0) * sw / 2.0
+        out_y = abs(ty) + max(0.0, sy - 1.0) * sh / 2.0
+        if out_x > limit:
+            f = limit / out_x
+            tx *= f
+            sx = 1.0 + (sx - 1.0) * f
+        if out_y > limit:
+            f = limit / out_y
+            ty *= f
+            sy = 1.0 + (sy - 1.0) * f
 
-        layout.setPivotX(float(left if sgn_x > 0 else right))
-        layout.setPivotY(float(top if sgn_y > 0 else bottom))
+        layout.setPivotX((left + right) / 2.0)
+        layout.setPivotY((top + bottom) / 2.0)
         layout.setTranslationX(float(tx))
         layout.setTranslationY(float(ty))
         layout.setScaleX(float(sx))
@@ -454,8 +522,8 @@ class _MenuFx:
             PropertyValuesHolder.ofFloat("scaleX", layout.getScaleX(), 1.0),
             PropertyValuesHolder.ofFloat("scaleY", layout.getScaleY(), 1.0),
         )
-        anim.setDuration(520)
-        anim.setInterpolator(OvershootInterpolator(3.0))
+        anim.setDuration(950)
+        anim.setInterpolator(_SpringInterpolator())
         anim.start()
         self.spring = anim
 
@@ -476,6 +544,7 @@ class MenuMotionPlugin(BasePlugin):
         self.enabled = True
         self.pill_on = True
         self.glow_on = True
+        self.light_on = True
         self.glow_level = 1
         self.pill_ms = PILL_MS[1]
         self.stretch_mul = STRETCH_MUL[2]
@@ -520,14 +589,16 @@ class MenuMotionPlugin(BasePlugin):
                    subtext="A round highlight follows your finger from row to row"),
             Selector(key="pill_speed", text="Selector speed", default=1,
                      items=["Fast", "Normal", "Soft"]),
+            Switch(key="light_on", text="Menu light", default=True,
+                   subtext="The whole menu lights up softly while you touch it"),
             Switch(key="glow_on", text="Finger glow", default=True,
                    subtext="Soft light under your finger"),
             Selector(key="glow_level", text="Glow size", default=1,
                      items=["Low", "Normal", "High"]),
-            Selector(key="stretch_level", text="Menu stretch", default=2,
+            Selector(key="stretch_level", text="Menu follows finger", default=2,
                      items=["Off", "Low", "Normal", "High"]),
             Divider(text="Works for menus you open with a long press and slide over, and for any menu you tap "
-                         "and then slide over. The whole menu leans toward your finger in every direction."),
+                         "and then slide over. Timing, tint and rubber band follow the ColorOS 17 popup menu."),
         ]
 
     # ----- settings -----
@@ -537,6 +608,7 @@ class MenuMotionPlugin(BasePlugin):
             self.enabled = bool(self.get_setting("enabled", True))
             self.pill_on = bool(self.get_setting("pill_on", True))
             self.glow_on = bool(self.get_setting("glow_on", True))
+            self.light_on = bool(self.get_setting("light_on", True))
             self.glow_level = max(0, min(2, int(self.get_setting("glow_level", 1))))
             self.pill_ms = PILL_MS[max(0, min(2, int(self.get_setting("pill_speed", 1))))]
             self.stretch_mul = STRETCH_MUL[max(0, min(3, int(self.get_setting("stretch_level", 2))))]
