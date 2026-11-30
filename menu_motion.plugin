@@ -22,7 +22,7 @@ __description__ = (
     "a soft glow under the finger and a rubber-band stretch of the menu."
 )
 __author__ = "Claude"
-__version__ = "0.3.0"
+__version__ = "0.3.1"
 __icon__ = "exteraPlugins/1"
 __app_version__ = ">=13.2.1"
 
@@ -42,6 +42,7 @@ DEFORM_REACH_DP = 150.0
 DEAD_ZONE_PX = 5.0
 EDGE_LIMIT_DP = 7.5                  # the popup window leaves 8 dp around the menu, more would be cut off
 SHAPE_RADIUS_DP = 12
+OVERLAY_RADIUS_DP = 26                # menus of the header buttons (3 dots) are drawn by an overlay with 26 dp corners
 
 
 def _dp(value):
@@ -134,6 +135,9 @@ class _MenuFx:
             pass
         self.dark = dark
         self.tint = (255, 255, 255) if dark else (0, 0, 0)
+        self.is_overlay = False
+        self.target = layout
+        self._refresh_target()
 
         # host: sits exactly on the menu shape and clips everything to its rounded corners
         self.host = FrameLayout(context)
@@ -141,7 +145,7 @@ class _MenuFx:
         host_bg = GradientDrawable()
         host_bg.setShape(GradientDrawable.RECTANGLE)
         host_bg.setColor(_argb(1, 0, 0, 0))
-        host_bg.setCornerRadius(float(_dp(SHAPE_RADIUS_DP)))
+        host_bg.setCornerRadius(float(_dp(OVERLAY_RADIUS_DP if self.is_overlay else SHAPE_RADIUS_DP)))
         self.host.setBackground(host_bg)
         self.host.setClipToOutline(True)
 
@@ -219,6 +223,22 @@ class _MenuFx:
             cur = parent
         return x, y, False
 
+    def _refresh_target(self):
+        """The 3-dot menu is drawn by a screen overlay (glass included), so that overlay is what has to move."""
+        new_overlay = False
+        new_target = self.layout
+        try:
+            parent = self.layout.getParent()
+            if parent is not None and str(parent.getClass().getSimpleName()) == "SimpleActionBarMenuOverlay":
+                new_overlay = True
+                new_target = parent
+        except Exception:
+            pass
+        if new_target is not self.target:
+            self._reset_transform()
+        self.is_overlay = new_overlay
+        self.target = new_target
+
     def _relayout_host(self):
         left, top, right, bottom = self.rect
         self.host.measure(
@@ -285,6 +305,7 @@ class _MenuFx:
             if self.spring is not None:
                 self.spring.cancel()
                 self.spring = None
+            self._refresh_target()
             self._reset_transform()
             self.origin = self._screen_origin(layout)
             self.down = (float(raw_x), float(raw_y))
@@ -325,11 +346,13 @@ class _MenuFx:
         self.has_item = False
         if self.stretching:
             self.stretching = False
-            if clicked:
-                # the menu is most likely closing, only spring back if it stays open
+            if clicked and not self.is_overlay:
+                # a popup window is most likely closing, only spring back if it stays open
                 run_on_ui_thread(self._spring_back_if_alive, 450)
             else:
                 self._spring_back()
+                if clicked:
+                    run_on_ui_thread(self._spring_back_if_alive, 1100)
 
     def _clear_item_backgrounds(self):
         # the built-in press highlight would sit under our selector, so the capsule replaces it
@@ -476,8 +499,8 @@ class _MenuFx:
         sx = 1.0 + (sx - 1.0) * mul
         sy = 1.0 + (sy - 1.0) * mul
 
-        # never push the shape past the 8 dp of window around it, or its edge would be cut off
-        limit = _dp(EDGE_LIMIT_DP)
+        # a popup window leaves only 8 dp around the shape; the screen overlay of the 3-dot menu has all the room
+        limit = _dp(40) if self.is_overlay else _dp(EDGE_LIMIT_DP)
         out_x = abs(tx) + max(0.0, sx - 1.0) * sw / 2.0
         out_y = abs(ty) + max(0.0, sy - 1.0) * sh / 2.0
         if out_x > limit:
@@ -489,38 +512,57 @@ class _MenuFx:
             ty *= f
             sy = 1.0 + (sy - 1.0) * f
 
-        layout.setPivotX((left + right) / 2.0)
-        layout.setPivotY((top + bottom) / 2.0)
-        layout.setTranslationX(float(tx))
-        layout.setTranslationY(float(ty))
-        layout.setScaleX(float(sx))
-        layout.setScaleY(float(sy))
+        target = self.target
+        if self.is_overlay:
+            # the overlay is a full-screen layer: pivot at the middle of the menu inside it
+            pivot_x = layout.getLeft() + (left + right) / 2.0
+            pivot_y = layout.getTop() + (top + bottom) / 2.0
+        else:
+            pivot_x = (left + right) / 2.0
+            pivot_y = (top + bottom) / 2.0
+            try:
+                if layout.swipeBackGravityRight:
+                    tx = 0.0  # this layout sets its own translation on every draw
+            except Exception:
+                pass
+        target.setPivotX(float(pivot_x))
+        target.setPivotY(float(pivot_y))
+        target.setTranslationX(float(tx))
+        target.setTranslationY(float(ty))
+        target.setScaleX(float(sx))
+        target.setScaleY(float(sy))
         self.stretching = True
 
     def _reset_transform(self):
-        layout = self.layout
-        layout.setTranslationX(0.0)
-        layout.setTranslationY(0.0)
-        layout.setScaleX(1.0)
-        layout.setScaleY(1.0)
+        target = self.target
+        try:
+            target.setTranslationX(0.0)
+            target.setTranslationY(0.0)
+            target.setScaleX(1.0)
+            target.setScaleY(1.0)
+        except Exception:
+            pass
 
     def _spring_back_if_alive(self):
         try:
-            if self.layout.isAttachedToWindow() and self.origin is None:
-                self._spring_back()
+            if self.layout.isAttachedToWindow():
+                if self.origin is None:
+                    self._spring_back()
+            else:
+                self._reset_transform()  # the menu is gone: never leave the shared overlay transformed
         except Exception:
             pass
 
     def _spring_back(self):
-        layout = self.layout
+        target = self.target
         if self.spring is not None:
             self.spring.cancel()
         anim = ObjectAnimator.ofPropertyValuesHolder(
-            layout,
-            PropertyValuesHolder.ofFloat("translationX", layout.getTranslationX(), 0.0),
-            PropertyValuesHolder.ofFloat("translationY", layout.getTranslationY(), 0.0),
-            PropertyValuesHolder.ofFloat("scaleX", layout.getScaleX(), 1.0),
-            PropertyValuesHolder.ofFloat("scaleY", layout.getScaleY(), 1.0),
+            target,
+            PropertyValuesHolder.ofFloat("translationX", target.getTranslationX(), 0.0),
+            PropertyValuesHolder.ofFloat("translationY", target.getTranslationY(), 0.0),
+            PropertyValuesHolder.ofFloat("scaleX", target.getScaleX(), 1.0),
+            PropertyValuesHolder.ofFloat("scaleY", target.getScaleY(), 1.0),
         )
         anim.setDuration(950)
         anim.setInterpolator(_SpringInterpolator())
