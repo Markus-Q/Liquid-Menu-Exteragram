@@ -1,0 +1,499 @@
+import math
+
+from java import dynamic_proxy, jarray, jint
+from java.lang import System
+from android.animation import ObjectAnimator, PropertyValuesHolder
+from android.graphics.drawable import GradientDrawable
+from android.view import MotionEvent, View
+from android.view.animation import DecelerateInterpolator, OvershootInterpolator
+
+from android_utils import run_on_ui_thread
+from base_plugin import BasePlugin
+from hook_utils import get_method, get_private_field, java_class
+from org.telegram.messenger import AndroidUtilities
+from org.telegram.ui.ActionBar import Theme
+from ui.settings import Divider, Header, Selector, Switch
+
+__id__ = "menu_motion"
+__name__ = "Menu Motion"
+__description__ = (
+    "Adds the finger-following motion to popup menus: a sliding selector pill, "
+    "a soft glow under the finger and a rubber-band stretch of the menu."
+)
+__author__ = "Claude"
+__version__ = "0.1.0"
+__icon__ = "exteraPlugins/1"
+__app_version__ = ">=13.2.1"
+
+PILL_MS = [110, 160, 240]
+GLOW_SIZE_DP = [130, 160, 210]
+GLOW_ALPHA = [0.55, 1.0, 1.0]
+STRETCH_MUL = [0.0, 0.6, 1.0, 1.5]
+
+
+def _dp(value):
+    return int(AndroidUtilities.dp(float(value)))
+
+
+def _argb(a, r, g, b):
+    value = (a << 24) | (r << 16) | (g << 8) | b
+    return value - (1 << 32) if value >= (1 << 31) else value
+
+
+class _ItemTouch(dynamic_proxy(View.OnTouchListener)):
+    def __init__(self, plugin):
+        super().__init__()
+        self.plugin = plugin
+
+    def onTouch(self, view, event):
+        try:
+            self.plugin.on_item_touch(view, event)
+        except Exception:
+            pass
+        return False
+
+
+class _MenuFx:
+    """Overlay effects for one menu layout: selector pill, finger glow and stretch."""
+
+    def __init__(self, plugin, layout):
+        self.plugin = plugin
+        self.layout = layout
+        context = layout.getContext()
+
+        dark = True
+        try:
+            dark = bool(Theme.isCurrentThemeDark())
+        except Exception:
+            pass
+
+        self.pill = View(context)
+        self.pill_bg = GradientDrawable()
+        self.pill_bg.setShape(GradientDrawable.RECTANGLE)
+        self.pill_bg.setColor(_argb(0x2E, 255, 255, 255) if dark else _argb(0x1C, 0, 0, 0))
+        self.pill.setBackground(self.pill_bg)
+        self.pill.setAlpha(0.0)
+
+        self.glow = View(context)
+        self.glow_bg = GradientDrawable()
+        self.glow_bg.setShape(GradientDrawable.RECTANGLE)
+        self.glow_bg.setGradientType(GradientDrawable.RADIAL_GRADIENT)
+        if dark:
+            colors = [_argb(0x4A, 255, 255, 255), _argb(0x00, 255, 255, 255)]
+        else:
+            colors = [_argb(0x26, 0, 0, 0), _argb(0x00, 0, 0, 0)]
+        self.glow_bg.setColors(jarray(jint)(colors))
+        self.glow.setBackground(self.glow_bg)
+        self.glow.setAlpha(0.0)
+
+        overlay = layout.getOverlay()
+        overlay.add(self.pill)
+        overlay.add(self.glow)
+
+        self.pill_w = -1
+        self.pill_h = -1
+        self.pill_vis = False
+        self.pill_key = None
+        self.glow_vis = False
+        self.glow_size = 0
+        self.stretching = False
+        self.spring = None
+        self.origin = None
+        self.has_item = False
+
+    # ----- helpers -----
+
+    def _screen_origin(self, view):
+        arr = jarray(jint)([0, 0])
+        view.getLocationOnScreen(arr)
+        return arr[0], arr[1]
+
+    def _rel(self, item):
+        """Position of item inside the layout, ignoring transforms of the layout itself."""
+        x = 0.0
+        y = 0.0
+        cur = item
+        for _ in range(14):
+            if cur is None:
+                return x, y, False
+            if cur.equals(self.layout):
+                return x, y, True
+            x += cur.getLeft() + cur.getTranslationX()
+            y += cur.getTop() + cur.getTranslationY()
+            parent = cur.getParent()
+            if parent is None:
+                return x, y, False
+            try:
+                x -= parent.getScrollX()
+                y -= parent.getScrollY()
+            except Exception:
+                pass
+            cur = parent
+        return x, y, False
+
+    # ----- gesture -----
+
+    def update(self, item, raw_x, raw_y):
+        plugin = self.plugin
+        layout = self.layout
+        if self.origin is None:
+            plugin.load_settings()
+            self.origin = self._screen_origin(layout)
+            if self.spring is not None:
+                self.spring.cancel()
+                self.spring = None
+
+        self.has_item = item is not None
+        fx = raw_x - self.origin[0]
+        fy = raw_y - self.origin[1]
+
+        if item is not None and plugin.pill_on:
+            self._move_pill(item)
+        elif item is None:
+            self._hide_pill()
+
+        if plugin.glow_on:
+            inside = 0 <= fx <= layout.getWidth() and 0 <= fy <= layout.getHeight()
+            self._move_glow(fx, fy, inside)
+
+        if plugin.stretch_mul > 0:
+            self._stretch(fx, fy)
+
+    def release(self, clicked):
+        self._hide_pill()
+        self._hide_glow()
+        self.origin = None
+        self.has_item = False
+        if self.stretching:
+            self.stretching = False
+            if clicked:
+                # the menu is most likely closing, only spring back if it stays open
+                run_on_ui_thread(self._spring_back_if_alive, 450)
+            else:
+                self._spring_back()
+
+    # ----- pill -----
+
+    def _move_pill(self, item):
+        plugin = self.plugin
+        width = item.getWidth()
+        height = item.getHeight()
+        if width <= 0 or height <= 0:
+            return
+        x, y, ok = self._rel(item)
+        if not ok:
+            ix, iy = self._screen_origin(item)
+            x = ix - self.origin[0]
+            y = iy - self.origin[1]
+
+        w = width - _dp(12)
+        h = height - _dp(6)
+        if w <= 0 or h <= 0:
+            return
+        tx = float(x + _dp(6))
+        ty = float(y + _dp(3))
+
+        if w != self.pill_w or h != self.pill_h:
+            self.pill.layout(0, 0, w, h)
+            self.pill_w = w
+            self.pill_h = h
+            self.pill_bg.setCornerRadius(float(min(_dp(14), h / 2.0)))
+
+        key = item.hashCode()
+        pill = self.pill
+        if not self.pill_vis:
+            pill.animate().cancel()
+            pill.setTranslationX(tx)
+            pill.setTranslationY(ty)
+            pill.setAlpha(0.0)
+            pill.animate().alpha(1.0).setDuration(110).setInterpolator(DecelerateInterpolator()).start()
+            self.pill_vis = True
+            self.pill_key = key
+        elif key != self.pill_key:
+            pill.animate().cancel()
+            pill.animate().translationX(tx).translationY(ty).alpha(1.0) \
+                .setDuration(plugin.pill_ms).setInterpolator(DecelerateInterpolator(1.6)).start()
+            self.pill_key = key
+
+    def _hide_pill(self):
+        if self.pill_vis:
+            self.pill.animate().cancel()
+            self.pill.animate().alpha(0.0).setDuration(150).setInterpolator(DecelerateInterpolator()).start()
+            self.pill_vis = False
+            self.pill_key = None
+
+    # ----- glow -----
+
+    def _ensure_glow_size(self):
+        size = _dp(GLOW_SIZE_DP[self.plugin.glow_level])
+        if size != self.glow_size:
+            self.glow_size = size
+            self.glow.layout(0, 0, size, size)
+            self.glow_bg.setGradientRadius(float(size / 2.0))
+
+    def _move_glow(self, fx, fy, show):
+        glow = self.glow
+        if not show:
+            self._hide_glow()
+            return
+        self._ensure_glow_size()
+        half = self.glow_size / 2.0
+        if not self.glow_vis:
+            glow.animate().cancel()
+            glow.setTranslationX(float(fx - half))
+            glow.setTranslationY(float(fy - half))
+            glow.setAlpha(0.0)
+            glow.animate().alpha(GLOW_ALPHA[self.plugin.glow_level]).setDuration(120) \
+                .setInterpolator(DecelerateInterpolator()).start()
+            self.glow_vis = True
+        else:
+            glow.setTranslationX(float(fx - half))
+            glow.setTranslationY(float(fy - half))
+
+    def _hide_glow(self):
+        if self.glow_vis:
+            self.glow.animate().cancel()
+            self.glow.animate().alpha(0.0).setDuration(180).setInterpolator(DecelerateInterpolator()).start()
+            self.glow_vis = False
+
+    # ----- stretch -----
+
+    def _stretch(self, fx, fy):
+        layout = self.layout
+        mul = self.plugin.stretch_mul
+        width = layout.getWidth()
+        height = layout.getHeight()
+        if width <= 0 or height <= 0:
+            return
+
+        half_h = height / 2.0
+        half_w = width / 2.0
+        dy = fy - half_h
+        dx = fx - half_w
+        n = max(-1.0, min(1.0, dy / half_h))
+
+        over_y = max(0.0, abs(dy) - half_h)
+        over_x = max(0.0, abs(dx) - half_w)
+        rub_y = _dp(16) * (1.0 - math.exp(-over_y / _dp(90)))
+        rub_x = _dp(10) * (1.0 - math.exp(-over_x / _dp(90)))
+        sign_y = 1.0 if dy >= 0 else -1.0
+        sign_x = 1.0 if dx >= 0 else -1.0
+
+        ty = (n * _dp(2.5) + sign_y * rub_y) * mul
+        tx = sign_x * rub_x * mul
+        sy = 1.0 + (abs(n) * 0.006 + rub_y / height * 0.9) * mul
+        sx = 1.0 - (abs(n) * 0.002 + rub_y / height * 0.25) * mul
+
+        layout.setPivotX(float(half_w))
+        layout.setPivotY(0.0 if dy >= 0 else float(height))
+        layout.setTranslationX(float(tx))
+        layout.setTranslationY(float(ty))
+        layout.setScaleX(float(sx))
+        layout.setScaleY(float(sy))
+        self.stretching = True
+
+    def _spring_back_if_alive(self):
+        try:
+            if self.layout.isAttachedToWindow() and self.origin is None:
+                self._spring_back()
+        except Exception:
+            pass
+
+    def _spring_back(self):
+        layout = self.layout
+        if self.spring is not None:
+            self.spring.cancel()
+        anim = ObjectAnimator.ofPropertyValuesHolder(
+            layout,
+            PropertyValuesHolder.ofFloat("translationX", layout.getTranslationX(), 0.0),
+            PropertyValuesHolder.ofFloat("translationY", layout.getTranslationY(), 0.0),
+            PropertyValuesHolder.ofFloat("scaleX", layout.getScaleX(), 1.0),
+            PropertyValuesHolder.ofFloat("scaleY", layout.getScaleY(), 1.0),
+        )
+        anim.setDuration(430)
+        anim.setInterpolator(OvershootInterpolator(2.2))
+        anim.start()
+        self.spring = anim
+
+    def destroy(self):
+        try:
+            if self.spring is not None:
+                self.spring.cancel()
+            overlay = self.layout.getOverlay()
+            overlay.remove(self.pill)
+            overlay.remove(self.glow)
+            self.layout.setTranslationX(0.0)
+            self.layout.setTranslationY(0.0)
+            self.layout.setScaleX(1.0)
+            self.layout.setScaleY(1.0)
+        except Exception:
+            pass
+
+
+class MenuMotionPlugin(BasePlugin):
+    def on_plugin_load(self):
+        self.active = True
+        self.ctrls = {}
+        self.enabled = True
+        self.pill_on = True
+        self.glow_on = True
+        self.glow_level = 1
+        self.pill_ms = PILL_MS[1]
+        self.stretch_mul = STRETCH_MUL[2]
+        self.load_settings()
+
+        self.layout_cls = java_class("org.telegram.ui.ActionBar.ActionBarPopupWindow$ActionBarPopupWindowLayout")
+        self.touch = _ItemTouch(self)
+
+        item_options = "org.telegram.ui.Components.ItemOptions"
+        update_hover = get_method(item_options, "updateHover", "int", "int")
+        release_hover = get_method(item_options, "releaseHover", "int", "int")
+        cancel_hover = get_method(item_options, "cancelHover")
+        if update_hover is not None:
+            self.hook_method(update_hover, after=self._after_update_hover)
+        if release_hover is not None:
+            self.hook_method(release_hover, after=self._after_release_hover)
+        if cancel_hover is not None:
+            self.hook_method(cancel_hover, after=self._after_cancel_hover)
+        self.log(
+            "hover hooks: update=%s release=%s cancel=%s" % (
+                update_hover is not None, release_hover is not None, cancel_hover is not None)
+        )
+
+        sub_item = java_class("org.telegram.ui.ActionBar.ActionBarMenuSubItem")
+        if sub_item is not None:
+            hooks = self.hook_all_constructors(sub_item, after=self._after_sub_item)
+            self.log("menu item hooks: %s" % (hooks is not None))
+
+    def on_plugin_unload(self):
+        self.active = False
+        for fx in list(self.ctrls.values()):
+            fx.destroy()
+        self.ctrls.clear()
+
+    def create_settings(self):
+        return [
+            Header(text="Menu Motion"),
+            Switch(key="enabled", text="Enable", default=True,
+                   subtext="Applies to the next menu you open"),
+            Switch(key="pill_on", text="Sliding selector", default=True,
+                   subtext="A highlight pill glides between the menu rows"),
+            Selector(key="pill_speed", text="Selector speed", default=1,
+                     items=["Fast", "Normal", "Soft"]),
+            Switch(key="glow_on", text="Finger glow", default=True,
+                   subtext="Soft light under your finger"),
+            Selector(key="glow_level", text="Glow size", default=1,
+                     items=["Low", "Normal", "High"]),
+            Selector(key="stretch_level", text="Menu stretch", default=2,
+                     items=["Off", "Low", "Normal", "High"]),
+            Divider(text="The selector and glow work for menus you open with a long press and slide over, "
+                         "and for any menu row you press. Stretch reacts when you drag toward or past the menu edge."),
+        ]
+
+    # ----- settings -----
+
+    def load_settings(self):
+        try:
+            self.enabled = bool(self.get_setting("enabled", True))
+            self.pill_on = bool(self.get_setting("pill_on", True))
+            self.glow_on = bool(self.get_setting("glow_on", True))
+            self.glow_level = max(0, min(2, int(self.get_setting("glow_level", 1))))
+            self.pill_ms = PILL_MS[max(0, min(2, int(self.get_setting("pill_speed", 1))))]
+            self.stretch_mul = STRETCH_MUL[max(0, min(3, int(self.get_setting("stretch_level", 2))))]
+        except Exception:
+            pass
+
+    # ----- controllers -----
+
+    def _ctrl(self, layout, create=True):
+        key = System.identityHashCode(layout)
+        fx = self.ctrls.get(key)
+        if fx is None and create:
+            if len(self.ctrls) >= 6:
+                for old_key, old in list(self.ctrls.items()):
+                    try:
+                        alive = old.layout.isAttachedToWindow()
+                    except Exception:
+                        alive = False
+                    if not alive:
+                        old.destroy()
+                        self.ctrls.pop(old_key, None)
+            fx = _MenuFx(self, layout)
+            self.ctrls[key] = fx
+        return fx
+
+    def _find_layout(self, view):
+        cur = view.getParent()
+        for _ in range(12):
+            if cur is None:
+                return None
+            if self.layout_cls.isInstance(cur):
+                return cur
+            try:
+                cur = cur.getParent()
+            except Exception:
+                return None
+        return None
+
+    # ----- hover (long press, then slide) -----
+
+    def _after_update_hover(self, param):
+        if not self.active or not self.enabled:
+            return
+        try:
+            options = param.thisObject
+            layout = get_private_field(options, "layout")
+            if layout is None:
+                return
+            hovered = get_private_field(options, "hoveredItem")
+            self._ctrl(layout).update(hovered, int(param.args[0]), int(param.args[1]))
+        except Exception:
+            pass
+
+    def _after_release_hover(self, param):
+        try:
+            layout = get_private_field(param.thisObject, "layout")
+            if layout is None:
+                return
+            fx = self._ctrl(layout, create=False)
+            if fx is not None:
+                fx.release(fx.has_item)
+        except Exception:
+            pass
+
+    def _after_cancel_hover(self, param):
+        try:
+            layout = get_private_field(param.thisObject, "layout")
+            if layout is None:
+                return
+            fx = self._ctrl(layout, create=False)
+            if fx is not None:
+                fx.release(False)
+        except Exception:
+            pass
+
+    # ----- direct touches on menu rows -----
+
+    def _after_sub_item(self, param):
+        try:
+            param.thisObject.setOnTouchListener(self.touch)
+        except Exception:
+            pass
+
+    def on_item_touch(self, view, event):
+        if not self.active or not self.enabled:
+            return
+        action = event.getActionMasked()
+        if action == MotionEvent.ACTION_DOWN or action == MotionEvent.ACTION_MOVE:
+            layout = self._find_layout(view)
+            if layout is not None:
+                self._ctrl(layout).update(view, event.getRawX(), event.getRawY())
+        elif action == MotionEvent.ACTION_UP or action == MotionEvent.ACTION_CANCEL:
+            layout = self._find_layout(view)
+            if layout is None:
+                return
+            fx = self._ctrl(layout, create=False)
+            if fx is None:
+                return
+            inside = (0 <= event.getX() <= view.getWidth()) and (0 <= event.getY() <= view.getHeight())
+            fx.release(action == MotionEvent.ACTION_UP and inside)
