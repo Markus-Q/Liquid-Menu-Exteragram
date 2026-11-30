@@ -23,13 +23,15 @@ __description__ = (
     "a soft glow under the finger and a rubber-band stretch of the menu."
 )
 __author__ = "Claude"
-__version__ = "0.4.0"
+__version__ = "0.4.1"
 __icon__ = "exteraPlugins/1"
 __app_version__ = ">=13.2.1"
 
 # All numbers come from the ColorOS popup menu as measured in the Iris UI library (480 dpi OnePlus 15).
 PILL_MS = [170, 250, 380]            # the capsule hops to a new row (critically damped, response 0.15 s)
-PILL_INSET_DP = 6                    # equal air around the capsule on all four sides
+PILL_INSET_X_DP = 8                  # capsule is 8 dp in from the side edges (Iris UI)
+PILL_INSET_Y_POPUP_DP = 3            # popup windows: rows reach the shape edge, keep a little air
+PANEL_PAD_DP = 8                     # Iris panel: 8 dp air above the first and below the last row
 PILL_TINT = 0.161                    # capsule fill: 16.1 % white (dark) / black (light)
 PANEL_TINT = 0.095                   # whole menu lights up while a finger is down: 9.5 %
 GLOW_RADIUS_DP = [100, 140, 190]     # the Clock pill glow is 140 dp
@@ -287,10 +289,14 @@ class _MenuFx:
         layout = self.layout
         w = layout.getWidth()
         h = layout.getHeight()
-        left = layout.getPaddingLeft()
-        top = layout.getPaddingTop()
-        right = w - layout.getPaddingRight()
-        bottom = h - layout.getPaddingBottom()
+        if self.is_overlay:
+            # the overlay draws its glass around the whole layout (padding included)
+            left, top, right, bottom = 0, 0, w, h
+        else:
+            left = layout.getPaddingLeft()
+            top = layout.getPaddingTop()
+            right = w - layout.getPaddingRight()
+            bottom = h - layout.getPaddingBottom()
         if right - left <= 0 or bottom - top <= 0:
             return False
         rect = (left, top, right, bottom)
@@ -427,14 +433,17 @@ class _MenuFx:
             x = ix - self.origin[0]
             y = iy - self.origin[1]
 
-        # the same air on all four sides (6 dp), which also keeps the capsule concentric with the rounded menu corners
-        gap = _dp(PILL_INSET_DP)
-        w = width - gap * 2
-        h = height - gap * 2
+        # like the ColorOS capsule: full row height, 8 dp in from the sides. The header menu gets 8 dp of
+        # panel padding above and below the rows (see _after_items_override), so the capsule never touches the rim.
+        gx = _dp(PILL_INSET_X_DP)
+        padded = self.is_overlay and self.layout.getPaddingTop() >= _dp(PANEL_PAD_DP) - 1
+        gy = 0 if padded else _dp(PILL_INSET_Y_POPUP_DP)
+        w = width - gx * 2
+        h = height - gy * 2
         if w <= 0 or h <= 0:
             return
-        tx = float(x + gap - self.rect[0])
-        ty = float(y + gap - self.rect[1])
+        tx = float(x + gx - self.rect[0])
+        ty = float(y + gy - self.rect[1])
 
         pill = self.pill
         if w != self.pill_w or h != self.pill_h:
@@ -656,6 +665,9 @@ class MenuMotionPlugin(BasePlugin):
         for method in (add_view, add_view_lp):
             if method is not None:
                 self.hook_method(method, after=self._after_add_view)
+        items_override = get_method(layout_name, "setItemsSelectorOverride", "int", "int", "int")
+        if items_override is not None:
+            self.hook_method(items_override, after=self._after_items_override)
         sub_name = "org.telegram.ui.ActionBar.ActionBarMenuSubItem"
         set_override = get_method(sub_name, "setSelectorOverride", "int", "int", "int")
         if set_override is not None:
@@ -817,6 +829,18 @@ class MenuMotionPlugin(BasePlugin):
             child = param.args[0]
             if child.getMinimumWidth() == _dp(TG_MIN_WIDTH_DP):
                 child.setMinimumWidth(_dp(MIN_WIDTH_DP))
+        except Exception:
+            pass
+
+    def _after_items_override(self, param):
+        # the header menu overlay takes the popup look off the layout (padding 0): give the rows the
+        # 8 dp of air above and below that the ColorOS panel has
+        if not self.active or not self.enabled:
+            return
+        try:
+            self._fresh_settings()
+            if self.compact_on and int(param.args[0]) >= 0:
+                param.thisObject.setPadding(0, _dp(PANEL_PAD_DP), 0, _dp(PANEL_PAD_DP))
         except Exception:
             pass
 
