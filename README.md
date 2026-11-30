@@ -10,6 +10,8 @@ Timing, tints and rubber band use the values measured on the ColorOS 17 popup me
 
 The plugin is plain Python. It uses no network and no file access.
 
+- **Compact menu**: 40 dp rows, 15 text, 168 dp minimum width and a short separator, like the ColorOS menu.
+
 ## Install
 
 **Via repository (recommended):** in exteraGram open Plugins > Add Repository and enter

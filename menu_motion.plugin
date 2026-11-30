@@ -1,4 +1,5 @@
 import math
+import time
 
 from java import dynamic_proxy, jarray, jfloat, jint
 from java.lang import System
@@ -22,7 +23,7 @@ __description__ = (
     "a soft glow under the finger and a rubber-band stretch of the menu."
 )
 __author__ = "Claude"
-__version__ = "0.3.2"
+__version__ = "0.4.0"
 __icon__ = "exteraPlugins/1"
 __app_version__ = ">=13.2.1"
 
@@ -43,6 +44,12 @@ DEFORM_REACH_DP = 150.0
 DEAD_ZONE_PX = 5.0
 EDGE_LIMIT_DP = 7.5                  # the popup window leaves 8 dp around the menu, more would be cut off
 SHAPE_RADIUS_DP = 12
+# compact menu, as in the Iris UI popup: 40 dp rows, 15 text, 168 dp minimum width, short separator gap
+ROW_HEIGHT_DP = 40
+TEXT_SIZE = 15.0
+MIN_WIDTH_DP = 168
+TG_MIN_WIDTH_DP = 196
+GAP_HEIGHT_DP = 4
 OVERLAY_RADIUS_DP = 26                # menus of the header buttons (3 dots) are drawn by an overlay with 26 dp corners
 
 
@@ -126,6 +133,11 @@ def _style_gap(plugin, view):
         layers.setLayerInsetRight(0, _dp(20))
         view.setBackground(layers)
         view.setDividerVisible(False)
+        if plugin.compact_on:
+            lp = view.getLayoutParams()
+            if lp is not None and lp.height > _dp(GAP_HEIGHT_DP):
+                lp.height = _dp(GAP_HEIGHT_DP)
+                view.setLayoutParams(lp)
     except Exception:
         pass
 
@@ -612,6 +624,8 @@ class MenuMotionPlugin(BasePlugin):
         self.glow_on = True
         self.light_on = True
         self.divider_on = True
+        self.compact_on = True
+        self.settings_time = 0.0
         self.glow_level = 1
         self.pill_ms = PILL_MS[1]
         self.stretch_mul = STRETCH_MUL[2]
@@ -635,6 +649,17 @@ class MenuMotionPlugin(BasePlugin):
             "hover hooks: update=%s release=%s cancel=%s" % (
                 update_hover is not None, release_hover is not None, cancel_hover is not None)
         )
+
+        layout_name = "org.telegram.ui.ActionBar.ActionBarPopupWindow$ActionBarPopupWindowLayout"
+        add_view = get_method(layout_name, "addView", "android.view.View")
+        add_view_lp = get_method(layout_name, "addView", "android.view.View", "android.widget.LinearLayout$LayoutParams")
+        for method in (add_view, add_view_lp):
+            if method is not None:
+                self.hook_method(method, after=self._after_add_view)
+        sub_name = "org.telegram.ui.ActionBar.ActionBarMenuSubItem"
+        set_override = get_method(sub_name, "setSelectorOverride", "int", "int", "int")
+        if set_override is not None:
+            self.hook_method(set_override, after=self._after_selector_override)
 
         gap_name = "org.telegram.ui.ActionBar.ActionBarPopupWindow$GapView"
         gap_cls = java_class(gap_name)
@@ -667,6 +692,8 @@ class MenuMotionPlugin(BasePlugin):
                    subtext="A round highlight follows your finger from row to row"),
             Selector(key="pill_speed", text="Selector speed", default=1,
                      items=["Fast", "Normal", "Soft"]),
+            Switch(key="compact_on", text="Compact menu", default=True,
+                   subtext="Smaller rows, text and width, like the ColorOS menu"),
             Switch(key="divider_on", text="Thin divider", default=True,
                    subtext="A hairline instead of the thick separator band between menu groups"),
             Switch(key="light_on", text="Menu light", default=True,
@@ -690,6 +717,8 @@ class MenuMotionPlugin(BasePlugin):
             self.glow_on = bool(self.get_setting("glow_on", True))
             self.light_on = bool(self.get_setting("light_on", True))
             self.divider_on = bool(self.get_setting("divider_on", True))
+            self.compact_on = bool(self.get_setting("compact_on", True))
+            self.settings_time = time.time()
             self.glow_level = max(0, min(2, int(self.get_setting("glow_level", 1))))
             self.pill_ms = PILL_MS[max(0, min(2, int(self.get_setting("pill_speed", 1))))]
             self.stretch_mul = STRETCH_MUL[max(0, min(3, int(self.get_setting("stretch_level", 2))))]
@@ -765,6 +794,44 @@ class MenuMotionPlugin(BasePlugin):
         except Exception:
             pass
 
+    # ----- compact menu -----
+
+    def _fresh_settings(self):
+        if time.time() - self.settings_time > 2.0:
+            self.load_settings()
+
+    def _compact_item(self, item):
+        try:
+            item.setItemHeight(ROW_HEIGHT_DP)
+            item.getTextView().setTextSize(1, TEXT_SIZE)
+        except Exception:
+            pass
+
+    def _after_add_view(self, param):
+        if not self.active or not self.enabled:
+            return
+        try:
+            self._fresh_settings()
+            if not self.compact_on:
+                return
+            child = param.args[0]
+            if child.getMinimumWidth() == _dp(TG_MIN_WIDTH_DP):
+                child.setMinimumWidth(_dp(MIN_WIDTH_DP))
+        except Exception:
+            pass
+
+    def _after_selector_override(self, param):
+        # the header menu overlay adds extra height to every row, so the rows keep the same total height
+        if not self.active or not self.enabled or not self.compact_on:
+            return
+        try:
+            item = param.thisObject
+            extra = max(0, int(param.args[2]))
+            item.setItemHeight(ROW_HEIGHT_DP - extra)
+            item.requestLayout()
+        except Exception:
+            pass
+
     # ----- separators -----
 
     def _after_gap(self, param):
@@ -784,6 +851,10 @@ class MenuMotionPlugin(BasePlugin):
             param.thisObject.setOnTouchListener(self.touch)
         except Exception:
             pass
+        if self.active and self.enabled:
+            self._fresh_settings()
+            if self.compact_on:
+                self._compact_item(param.thisObject)
 
     def on_item_touch(self, view, event):
         if not self.active or not self.enabled:
