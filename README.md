@@ -11,7 +11,7 @@ Timing, tints and rubber band use the values measured on the ColorOS 17 popup me
 The plugin is plain Python. It uses no network and no file access.
 
 - **Compact menu**: 40 dp rows, 15 text, 168 dp minimum width and a short separator, like the ColorOS menu.
-- **iOS open and close**: the 3-dot header menu grows out of its button (height first, ~5 % overshoot, width follows) and pours back in 0.25 s, with the rows coming in out of focus and bent by the glass rim. Timings are fitted to an iOS screen recording.
+- **iOS open and close**: the 3-dot header menu grows out of its button (height first, ~5 % overshoot, width follows) and pours back in 0.25 s, with a drop-shaped body, glass that bends its rim, rows that come in out of focus and vanish within 50 ms on closing (one AGSL shader over the menu; needs Android 13+). Timings are fitted to an iOS screen recording.
 
 ## Install
 

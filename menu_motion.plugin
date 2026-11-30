@@ -24,7 +24,7 @@ __description__ = (
     "a soft glow under the finger and a rubber-band stretch of the menu."
 )
 __author__ = "Claude"
-__version__ = "0.6.0"
+__version__ = "0.7.0"
 __icon__ = "exteraPlugins/1"
 __app_version__ = ">=13.2.1"
 
@@ -64,6 +64,8 @@ CLOSE_H = ((0.0, 1.0), (0.033, 1.05), (0.05, 0.93), (0.083, 0.71), (0.117, 0.48)
            (0.15, 0.29), (0.183, 0.16), (0.217, 0.07), (0.25, 0.0))
 CLOSE_W = ((0.0, 1.0), (0.033, 0.95), (0.05, 0.68), (0.083, 0.33), (0.117, 0.30),
            (0.15, 0.25), (0.183, 0.17), (0.217, 0.08), (0.25, 0.0))
+EGG_OPEN = 0.30                      # the body is wider at the bottom while it grows
+EGG_CLOSE = 0.65                     # ... and a drop with a narrow top when it pours back
 BLUR_IN_DP = 10.0                    # the rows come in out of focus
 BLUR_OUT_DP = 8.0
 OVERLAY_RADIUS_DP = 26                # menus of the header buttons (3 dots) are drawn by an overlay with 26 dp corners
@@ -170,6 +172,11 @@ def _spring(t, damping, period):
     return 1.0 - math.exp(-damping * w0 * t) * (math.cos(wd * t) + damping / root * math.sin(wd * t))
 
 
+def _smooth01(x):
+    x = max(0.0, min(1.0, x))
+    return x * x * (3.0 - 2.0 * x)
+
+
 def _table(points, t):
     """Linear interpolation through measured (time, value) points, flat after the last one."""
     if t <= points[0][0]:
@@ -202,18 +209,56 @@ def _field(obj, name):
     return field
 
 
-_LENS_AGSL = """
+_FX_AGSL = """
 uniform shader content;
-uniform float2 size;
-uniform float k;
+uniform float2 ctr;
+uniform float2 hsz;
+uniform float rad;
+uniform float egg;
+uniform float blur;
+uniform float lens;
+uniform float dpx;
+
+float sdRound(float2 P, float2 hs, float r) {
+    float2 q = abs(P) - (hs - float2(r));
+    return length(max(q, float2(0.0))) + min(max(q.x, q.y), 0.0) - r;
+}
+
 half4 main(float2 p) {
-    float2 uv = p / size * 2.0 - 1.0;
-    float r2 = dot(uv, uv);
-    // the glass of iOS bends what is behind its rim: the middle is magnified, the rim drags the rows along it
-    uv *= 1.0 - k * 0.30 * r2;
-    uv.x += k * 0.05 * sin(uv.y * 5.0 + 1.3);
-    uv.y += k * 0.04 * sin(uv.x * 4.0);
-    return content.eval((uv * 0.5 + 0.5) * size);
+    float2 P = p - ctr;
+    // the liquid body: wider at the bottom than at the top, a drop
+    float v = clamp(P.y / max(hsz.y * 2.0, 1.0) + 0.5, 0.0, 1.0);
+    float n = max(1.0 + egg * (v - 0.5), 0.2);
+    P.x /= n;
+    float d = sdRound(P, hsz, rad);
+    float2 q = abs(P) - (hsz - float2(rad));
+    float2 nrm;
+    if (q.x > 0.0 && q.y > 0.0) {
+        nrm = normalize(q) * float2(sign(P.x), sign(P.y));
+    } else if (q.x > q.y) {
+        nrm = float2(sign(P.x), 0.0);
+    } else {
+        nrm = float2(0.0, sign(P.y));
+    }
+    // the rim of the glass bends what lies under it
+    float band = 1.0 - smoothstep(0.0, 28.0 * dpx, -d);
+    float2 off = -nrm * (lens * 16.0 * dpx * band * band);
+    off.x += lens * 3.0 * dpx * sin(P.y / dpx * 0.30) * band;
+    off.y += lens * 3.0 * dpx * sin(P.x / dpx * 0.25) * band;
+    float2 src = ctr + P + off;
+    // the inside is out of focus, the rim stays sharp
+    float b = blur * smoothstep(3.0 * dpx, 14.0 * dpx, -d);
+    if (b < 0.5) {
+        return content.eval(src);
+    }
+    half4 acc = half4(0.0);
+    for (int i = 0; i < 12; i++) {
+        float fi = float(i) + 0.5;
+        float r = b * sqrt(fi / 12.0);
+        float a = fi * 2.39996;
+        acc += content.eval(src + float2(cos(a), sin(a)) * r);
+    }
+    return acc / 12.0;
 }
 """
 
@@ -745,6 +790,8 @@ class MenuMotionPlugin(BasePlugin):
         self.anim_prev = None
         self.blurs = {}
         self.lens = None
+        self.fx_active = False
+        self.fx_failed = False
         self.lens_tried = False
         self.settings_time = 0.0
         self.glow_level = 1
@@ -785,6 +832,7 @@ class MenuMotionPlugin(BasePlugin):
             self.hook_method(close_menu, after=self._after_close)
         if finish_menu is not None:
             self.hook_method(finish_menu, after=self._after_finish)
+        self._lens_shader()  # compile now, not while the first menu opens
         self.log("overlay hooks: step=%s cascade=%s close=%s finish=%s" % (
             step_anim is not None, cascade is not None, close_menu is not None, finish_menu is not None))
 
@@ -964,6 +1012,7 @@ class MenuMotionPlugin(BasePlugin):
                 w = f * _table(CLOSE_W, t)
             _field(o, "menuW").setFloat(o, float(w))
             _field(o, "menuH").setFloat(o, float(h))
+            self._overlay_fx(o, opened, t, w, h)
             # the bulge of the moving edge follows the speed of the height: keep it in step with the new curve
             prev = self.anim_prev
             vel = 0.0
@@ -975,11 +1024,68 @@ class MenuMotionPlugin(BasePlugin):
         except Exception:
             pass
 
+    def _overlay_fx(self, o, opened, t, w, h):
+        """The liquid of iOS: a drop-shaped body, glass that bends its rim and rows that come in out of focus.
+        One shader over the whole overlay, fed with the shape of this very frame."""
+        shader = self._lens_shader()
+        if shader is None:
+            return
+        try:
+            if opened:
+                u = max(0.0, min(1.0, t / 0.19))
+                blur = float(_dp(BLUR_IN_DP)) * (1.0 - u) ** 2
+                lens = (1.0 - u) ** 1.5
+                egg = EGG_OPEN * (1.0 - max(0.0, min(1.0, t / 0.25))) ** 1.5
+                done = t > 0.26
+            else:
+                tail = 1.0 - _smooth01((t - 0.16) / 0.08)
+                blur = float(_dp(BLUR_OUT_DP)) * _smooth01(t / 0.05) * tail
+                lens = 0.6 * _smooth01(t / 0.08) * tail
+                egg = (0.15 + (EGG_CLOSE - 0.15) * _smooth01(t / 0.2)) * tail
+                done = t > 0.26
+            if done:
+                if self.fx_active:
+                    self.fx_active = False
+                    o.setRenderEffect(None)
+                return
+            sr = _field(o, "startRect").get(o)
+            er = _field(o, "endRect").get(o)
+            if sr.isEmpty() or er.isEmpty():
+                return
+            item = _field(o, "item").get(o)
+            hidden = item is not None and item.getVisibility() != View.VISIBLE
+            sl = sr.centerX() if hidden else sr.left
+            st = sr.centerY() if hidden else sr.top
+            sri = sr.centerX() if hidden else sr.right
+            sb = sr.centerY() if hidden else sr.bottom
+            left = sl + (er.left - sl) * w
+            right = sri + (er.right - sri) * w
+            top = st + (er.top - st) * h
+            bottom = sb + (er.bottom - sb) * h
+            wid, hei = right - left, bottom - top
+            if wid < 2 or hei < 2:
+                return
+            ph = max(0.0, min(1.0, h))
+            rad = min(min(wid, hei) / 2.0, sr.height() / 2.0 + (float(_dp(OVERLAY_RADIUS_DP)) - sr.height() / 2.0) * ph)
+            shader.setFloatUniform("ctr", float((left + right) / 2.0), float((top + bottom) / 2.0))
+            shader.setFloatUniform("hsz", float(wid / 2.0), float(hei / 2.0))
+            shader.setFloatUniform("rad", float(rad))
+            shader.setFloatUniform("egg", float(egg))
+            shader.setFloatUniform("blur", float(blur))
+            shader.setFloatUniform("lens", float(lens))
+            shader.setFloatUniform("dpx", float(_dp(1)))
+            o.setRenderEffect(RenderEffect.createRuntimeShaderEffect(shader, "content"))
+            self.fx_active = True
+        except Exception as e:
+            if not self.fx_failed:
+                self.fx_failed = True
+                self.log("overlay fx failed: %s" % e)
+
     def _lens_shader(self):
         if not self.lens_tried:
             self.lens_tried = True
             try:
-                self.lens = RuntimeShader(_LENS_AGSL)
+                self.lens = RuntimeShader(_FX_AGSL)
             except Exception as e:
                 self.lens = None
                 self.log("lens shader unavailable: %s" % e)
@@ -992,7 +1098,7 @@ class MenuMotionPlugin(BasePlugin):
                 old[0].cancel()
             anim = ValueAnimator.ofFloat(0.0, 1.0)
             anim.setDuration(duration_ms)
-            listener = _FxAnim(view, self._lens_shader(), blur0, blur1, k0, k1)
+            listener = _FxAnim(view, None, blur0, blur1, k0, k1)
             anim.addUpdateListener(listener)
             self.blurs[view.hashCode()] = (anim, listener)
             listener.apply(0.0)
@@ -1019,7 +1125,10 @@ class MenuMotionPlugin(BasePlugin):
                 child.setTranslationY(0.0)
                 child.animate().alpha(1.0 if child.isEnabled() else 0.5).setStartDelay(20).setDuration(150) \
                     .setInterpolator(DecelerateInterpolator(1.5)).start()
-            self._blur(content, float(_dp(BLUR_IN_DP)), 0.0, 1.0, 0.0, 210)
+            content.animate().cancel()
+            content.setAlpha(1.0)
+            if self._lens_shader() is None:
+                self._blur(content, float(_dp(BLUR_IN_DP)), 0.0, 0.0, 0.0, 210)
         except Exception:
             pass
 
@@ -1032,15 +1141,24 @@ class MenuMotionPlugin(BasePlugin):
                 return
             content = _field(o, "content").get(o)
             if content is not None and _field(o, "animating").getBoolean(o):
-                self._blur(content, 0.0, float(_dp(BLUR_OUT_DP)), 0.0, 0.6, 110)
+                # on iOS the rows are gone within 50 ms, the empty body pours back alone
+                content.animate().cancel()
+                content.animate().alpha(0.0).setDuration(45).setInterpolator(DecelerateInterpolator(1.2)).start()
+                if self._lens_shader() is None:
+                    self._blur(content, 0.0, float(_dp(BLUR_OUT_DP)), 0.0, 0.0, 110)
         except Exception:
             pass
 
     def _after_finish(self, param):
         try:
             o = param.thisObject
+            if self.fx_active:
+                self.fx_active = False
+                o.setRenderEffect(None)
             content = _field(o, "content").get(o)
             if content is not None:
+                content.animate().cancel()
+                content.setAlpha(1.0)
                 old = self.blurs.pop(content.hashCode(), None)
                 if old is not None:
                     old[0].cancel()
