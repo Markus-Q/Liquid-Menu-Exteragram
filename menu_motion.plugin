@@ -6,7 +6,7 @@ from java.lang import System
 from android.animation import ObjectAnimator, PropertyValuesHolder, TimeInterpolator, ValueAnimator
 from android.graphics.drawable import ColorDrawable, Drawable, GradientDrawable, LayerDrawable
 from android.view import Gravity, MotionEvent, View
-from android.graphics import RenderEffect, Shader
+from android.graphics import RenderEffect, RuntimeShader, Shader
 from android.view.animation import AnimationUtils, DecelerateInterpolator
 from android.widget import FrameLayout
 
@@ -24,7 +24,7 @@ __description__ = (
     "a soft glow under the finger and a rubber-band stretch of the menu."
 )
 __author__ = "Claude"
-__version__ = "0.5.0"
+__version__ = "0.6.0"
 __icon__ = "exteraPlugins/1"
 __app_version__ = ">=13.2.1"
 
@@ -202,24 +202,51 @@ def _field(obj, name):
     return field
 
 
-class _BlurAnim(dynamic_proxy(ValueAnimator.AnimatorUpdateListener)):
-    """Animates a blur on a view: out of focus -> sharp (opening) or sharp -> out of focus (closing)."""
+_LENS_AGSL = """
+uniform shader content;
+uniform float2 size;
+uniform float k;
+half4 main(float2 p) {
+    float2 uv = p / size * 2.0 - 1.0;
+    float r2 = dot(uv, uv);
+    // the glass of iOS bends what is behind its rim: the middle is magnified, the rim drags the rows along it
+    uv *= 1.0 - k * 0.30 * r2;
+    uv.x += k * 0.05 * sin(uv.y * 5.0 + 1.3);
+    uv.y += k * 0.04 * sin(uv.x * 4.0);
+    return content.eval((uv * 0.5 + 0.5) * size);
+}
+"""
 
-    def __init__(self, view, start_px, end_px):
+
+class _FxAnim(dynamic_proxy(ValueAnimator.AnimatorUpdateListener)):
+    """Out of focus and bent by the glass -> sharp (opening), or the other way round (closing)."""
+
+    def __init__(self, view, shader, blur0, blur1, k0, k1):
         super().__init__()
         self.view = view
-        self.start_px = start_px
-        self.end_px = end_px
+        self.shader = shader
+        self.blur0, self.blur1, self.k0, self.k1 = blur0, blur1, k0, k1
+
+    def apply(self, p):
+        e = 1.0 - (1.0 - p) * (1.0 - p)
+        blur = self.blur0 + (self.blur1 - self.blur0) * e
+        k = self.k0 + (self.k1 - self.k0) * e
+        blur_fx = None
+        if blur >= 0.5:
+            blur_fx = RenderEffect.createBlurEffect(float(blur), float(blur), Shader.TileMode.CLAMP)
+        lens_fx = None
+        if self.shader is not None and abs(k) > 0.01 and self.view.getWidth() > 0:
+            self.shader.setFloatUniform("size", float(self.view.getWidth()), float(self.view.getHeight()))
+            self.shader.setFloatUniform("k", float(k))
+            lens_fx = RenderEffect.createRuntimeShaderEffect(self.shader, "content")
+        if blur_fx is not None and lens_fx is not None:
+            self.view.setRenderEffect(RenderEffect.createChainEffect(lens_fx, blur_fx))
+        else:
+            self.view.setRenderEffect(blur_fx or lens_fx)
 
     def onAnimationUpdate(self, animator):
         try:
-            p = float(animator.getAnimatedFraction())
-            e = 1.0 - (1.0 - p) * (1.0 - p)
-            radius = self.start_px + (self.end_px - self.start_px) * e
-            if radius < 0.5:
-                self.view.setRenderEffect(None)
-            else:
-                self.view.setRenderEffect(RenderEffect.createBlurEffect(float(radius), float(radius), Shader.TileMode.CLAMP))
+            self.apply(float(animator.getAnimatedFraction()))
         except Exception:
             pass
 
@@ -717,6 +744,8 @@ class MenuMotionPlugin(BasePlugin):
         self.anim_on = True
         self.anim_prev = None
         self.blurs = {}
+        self.lens = None
+        self.lens_tried = False
         self.settings_time = 0.0
         self.glow_level = 1
         self.pill_ms = PILL_MS[1]
@@ -946,21 +975,30 @@ class MenuMotionPlugin(BasePlugin):
         except Exception:
             pass
 
-    def _blur(self, view, start_px, end_px, duration_ms):
+    def _lens_shader(self):
+        if not self.lens_tried:
+            self.lens_tried = True
+            try:
+                self.lens = RuntimeShader(_LENS_AGSL)
+            except Exception as e:
+                self.lens = None
+                self.log("lens shader unavailable: %s" % e)
+        return self.lens
+
+    def _blur(self, view, blur0, blur1, k0, k1, duration_ms):
         try:
             old = self.blurs.pop(view.hashCode(), None)
             if old is not None:
                 old[0].cancel()
             anim = ValueAnimator.ofFloat(0.0, 1.0)
             anim.setDuration(duration_ms)
-            listener = _BlurAnim(view, start_px, end_px)
+            listener = _FxAnim(view, self._lens_shader(), blur0, blur1, k0, k1)
             anim.addUpdateListener(listener)
             self.blurs[view.hashCode()] = (anim, listener)
-            view.setRenderEffect(RenderEffect.createBlurEffect(
-                float(max(start_px, 0.6)), float(max(start_px, 0.6)), Shader.TileMode.CLAMP) if start_px >= 0.5 else None)
+            listener.apply(0.0)
             anim.start()
-        except Exception:
-            pass
+        except Exception as e:
+            self.log("fx failed: %s" % e)
 
     def _after_cascade(self, param):
         # iOS brings all rows in together and out of focus, not one after the other
@@ -981,7 +1019,7 @@ class MenuMotionPlugin(BasePlugin):
                 child.setTranslationY(0.0)
                 child.animate().alpha(1.0 if child.isEnabled() else 0.5).setStartDelay(20).setDuration(150) \
                     .setInterpolator(DecelerateInterpolator(1.5)).start()
-            self._blur(content, float(_dp(BLUR_IN_DP)), 0.0, 240)
+            self._blur(content, float(_dp(BLUR_IN_DP)), 0.0, 1.0, 0.0, 210)
         except Exception:
             pass
 
@@ -994,7 +1032,7 @@ class MenuMotionPlugin(BasePlugin):
                 return
             content = _field(o, "content").get(o)
             if content is not None and _field(o, "animating").getBoolean(o):
-                self._blur(content, 0.0, float(_dp(BLUR_OUT_DP)), 130)
+                self._blur(content, 0.0, float(_dp(BLUR_OUT_DP)), 0.0, 0.6, 110)
         except Exception:
             pass
 
