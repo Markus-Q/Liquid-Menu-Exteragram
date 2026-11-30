@@ -3,10 +3,11 @@ import time
 
 from java import dynamic_proxy, jarray, jfloat, jint
 from java.lang import System
-from android.animation import ObjectAnimator, PropertyValuesHolder, TimeInterpolator
+from android.animation import ObjectAnimator, PropertyValuesHolder, TimeInterpolator, ValueAnimator
 from android.graphics.drawable import ColorDrawable, Drawable, GradientDrawable, LayerDrawable
 from android.view import Gravity, MotionEvent, View
-from android.view.animation import DecelerateInterpolator
+from android.graphics import RenderEffect, Shader
+from android.view.animation import AnimationUtils, DecelerateInterpolator
 from android.widget import FrameLayout
 
 from android_utils import run_on_ui_thread
@@ -23,7 +24,7 @@ __description__ = (
     "a soft glow under the finger and a rubber-band stretch of the menu."
 )
 __author__ = "Claude"
-__version__ = "0.4.1"
+__version__ = "0.5.0"
 __icon__ = "exteraPlugins/1"
 __app_version__ = ">=13.2.1"
 
@@ -52,6 +53,19 @@ TEXT_SIZE = 15.0
 MIN_WIDTH_DP = 168
 TG_MIN_WIDTH_DP = 196
 GAP_HEIGHT_DP = 4
+
+# iOS open/close of the header menu, fitted to a screen recording (60 fps) of the iOS 26 menu:
+# the height leads and overshoots ~5 %, the width follows 40 ms later and barely overshoots
+OPEN_H = (0.0, 0.65, 0.28)           # delay s, damping, period s
+OPEN_W = (0.04, 0.90, 0.20)
+# close, measured: (seconds, fraction of the open size above the button pill); the width leads, the
+# height swells ~5 % for 33 ms and then pours back, total 0.25 s without any overshoot
+CLOSE_H = ((0.0, 1.0), (0.033, 1.05), (0.05, 0.93), (0.083, 0.71), (0.117, 0.48),
+           (0.15, 0.29), (0.183, 0.16), (0.217, 0.07), (0.25, 0.0))
+CLOSE_W = ((0.0, 1.0), (0.033, 0.95), (0.05, 0.68), (0.083, 0.33), (0.117, 0.30),
+           (0.15, 0.25), (0.183, 0.17), (0.217, 0.08), (0.25, 0.0))
+BLUR_IN_DP = 10.0                    # the rows come in out of focus
+BLUR_OUT_DP = 8.0
 OVERLAY_RADIUS_DP = 26                # menus of the header buttons (3 dots) are drawn by an overlay with 26 dp corners
 
 
@@ -142,6 +156,72 @@ def _style_gap(plugin, view):
                 view.setLayoutParams(lp)
     except Exception:
         pass
+
+
+def _spring(t, damping, period):
+    """Unit step response of a damped spring (0 before it starts, overshoots for damping < 1)."""
+    if t <= 0:
+        return 0.0
+    w0 = 2.0 * math.pi / period
+    if damping >= 0.999:
+        return 1.0 - math.exp(-w0 * t) * (1.0 + w0 * t)
+    root = math.sqrt(1.0 - damping * damping)
+    wd = w0 * root
+    return 1.0 - math.exp(-damping * w0 * t) * (math.cos(wd * t) + damping / root * math.sin(wd * t))
+
+
+def _table(points, t):
+    """Linear interpolation through measured (time, value) points, flat after the last one."""
+    if t <= points[0][0]:
+        return points[0][1]
+    for i in range(1, len(points)):
+        t1, v1 = points[i]
+        if t <= t1:
+            t0, v0 = points[i - 1]
+            return v0 + (v1 - v0) * (t - t0) / (t1 - t0)
+    return points[-1][1]
+
+
+_FIELD_CACHE = {}
+
+
+def _field(obj, name):
+    cls = obj.getClass()
+    key = (str(cls.getName()), name)
+    field = _FIELD_CACHE.get(key)
+    if field is None:
+        cur = cls
+        while cur is not None:
+            try:
+                field = cur.getDeclaredField(name)
+                break
+            except Exception:
+                cur = cur.getSuperclass()
+        field.setAccessible(True)
+        _FIELD_CACHE[key] = field
+    return field
+
+
+class _BlurAnim(dynamic_proxy(ValueAnimator.AnimatorUpdateListener)):
+    """Animates a blur on a view: out of focus -> sharp (opening) or sharp -> out of focus (closing)."""
+
+    def __init__(self, view, start_px, end_px):
+        super().__init__()
+        self.view = view
+        self.start_px = start_px
+        self.end_px = end_px
+
+    def onAnimationUpdate(self, animator):
+        try:
+            p = float(animator.getAnimatedFraction())
+            e = 1.0 - (1.0 - p) * (1.0 - p)
+            radius = self.start_px + (self.end_px - self.start_px) * e
+            if radius < 0.5:
+                self.view.setRenderEffect(None)
+            else:
+                self.view.setRenderEffect(RenderEffect.createBlurEffect(float(radius), float(radius), Shader.TileMode.CLAMP))
+        except Exception:
+            pass
 
 
 class _ItemTouch(dynamic_proxy(View.OnTouchListener)):
@@ -634,6 +714,9 @@ class MenuMotionPlugin(BasePlugin):
         self.light_on = True
         self.divider_on = True
         self.compact_on = True
+        self.anim_on = True
+        self.anim_prev = None
+        self.blurs = {}
         self.settings_time = 0.0
         self.glow_level = 1
         self.pill_ms = PILL_MS[1]
@@ -659,7 +742,23 @@ class MenuMotionPlugin(BasePlugin):
                 update_hover is not None, release_hover is not None, cancel_hover is not None)
         )
 
+        overlay_name = "org.telegram.ui.ActionBar.SimpleActionBarMenuOverlay"
         layout_name = "org.telegram.ui.ActionBar.ActionBarPopupWindow$ActionBarPopupWindowLayout"
+        step_anim = get_method(overlay_name, "stepAnimation")
+        cascade = get_method(overlay_name, "startItemsCascade", layout_name)
+        close_menu = get_method(overlay_name, "close", "boolean")
+        finish_menu = get_method(overlay_name, "finish")
+        if step_anim is not None:
+            self.hook_method(step_anim, after=self._after_step)
+        if cascade is not None:
+            self.hook_method(cascade, after=self._after_cascade)
+        if close_menu is not None:
+            self.hook_method(close_menu, after=self._after_close)
+        if finish_menu is not None:
+            self.hook_method(finish_menu, after=self._after_finish)
+        self.log("overlay hooks: step=%s cascade=%s close=%s finish=%s" % (
+            step_anim is not None, cascade is not None, close_menu is not None, finish_menu is not None))
+
         add_view = get_method(layout_name, "addView", "android.view.View")
         add_view_lp = get_method(layout_name, "addView", "android.view.View", "android.widget.LinearLayout$LayoutParams")
         for method in (add_view, add_view_lp):
@@ -704,6 +803,8 @@ class MenuMotionPlugin(BasePlugin):
                    subtext="A round highlight follows your finger from row to row"),
             Selector(key="pill_speed", text="Selector speed", default=1,
                      items=["Fast", "Normal", "Soft"]),
+            Switch(key="anim_on", text="iOS open and close", default=True,
+                   subtext="The header menu grows out of its button and pours back like on iOS"),
             Switch(key="compact_on", text="Compact menu", default=True,
                    subtext="Smaller rows, text and width, like the ColorOS menu"),
             Switch(key="divider_on", text="Thin divider", default=True,
@@ -730,6 +831,7 @@ class MenuMotionPlugin(BasePlugin):
             self.light_on = bool(self.get_setting("light_on", True))
             self.divider_on = bool(self.get_setting("divider_on", True))
             self.compact_on = bool(self.get_setting("compact_on", True))
+            self.anim_on = bool(self.get_setting("anim_on", True))
             self.settings_time = time.time()
             self.glow_level = max(0, min(2, int(self.get_setting("glow_level", 1))))
             self.pill_ms = PILL_MS[max(0, min(2, int(self.get_setting("pill_speed", 1))))]
@@ -803,6 +905,108 @@ class MenuMotionPlugin(BasePlugin):
             fx = self._ctrl(layout, create=False)
             if fx is not None:
                 fx.release(False)
+        except Exception:
+            pass
+
+    # ----- iOS open / close of the header menu -----
+
+    def _after_step(self, param):
+        if not self.active or not self.enabled or not self.anim_on:
+            return
+        try:
+            o = param.thisObject
+            if not _field(o, "animating").getBoolean(o):
+                return
+            start = _field(o, "animStart").getLong(o)
+            if start == 0:
+                return
+            scale = float(ValueAnimator.getDurationScale())
+            now = AnimationUtils.currentAnimationTimeMillis()
+            t = 10.0 if scale <= 0 else (now - start) / 1000.0 / scale
+            f = float(_field(o, "animFrom").getFloat(o))
+            opened = _field(o, "opened").getBoolean(o)
+            if opened:
+                if t > 0.7:
+                    return
+                h = f + (1.0 - f) * _spring(t - OPEN_H[0], OPEN_H[1], OPEN_H[2])
+                w = f + (1.0 - f) * _spring(t - OPEN_W[0], OPEN_W[1], OPEN_W[2])
+            else:
+                h = f * _table(CLOSE_H, t)
+                w = f * _table(CLOSE_W, t)
+            _field(o, "menuW").setFloat(o, float(w))
+            _field(o, "menuH").setFloat(o, float(h))
+            # the bulge of the moving edge follows the speed of the height: keep it in step with the new curve
+            prev = self.anim_prev
+            vel = 0.0
+            if prev is not None and prev[0] == start and t - prev[1] > 0.001:
+                vel = (h - prev[2]) / (t - prev[1])
+            self.anim_prev = (start, t, h)
+            _field(o, "menuHVel").setFloat(o, float(vel))
+            _field(o, "lastMenuH").setFloat(o, float(h))
+        except Exception:
+            pass
+
+    def _blur(self, view, start_px, end_px, duration_ms):
+        try:
+            old = self.blurs.pop(view.hashCode(), None)
+            if old is not None:
+                old[0].cancel()
+            anim = ValueAnimator.ofFloat(0.0, 1.0)
+            anim.setDuration(duration_ms)
+            listener = _BlurAnim(view, start_px, end_px)
+            anim.addUpdateListener(listener)
+            self.blurs[view.hashCode()] = (anim, listener)
+            view.setRenderEffect(RenderEffect.createBlurEffect(
+                float(max(start_px, 0.6)), float(max(start_px, 0.6)), Shader.TileMode.CLAMP) if start_px >= 0.5 else None)
+            anim.start()
+        except Exception:
+            pass
+
+    def _after_cascade(self, param):
+        # iOS brings all rows in together and out of focus, not one after the other
+        if not self.active or not self.enabled:
+            return
+        try:
+            self._fresh_settings()
+            if not self.anim_on:
+                return
+            content = param.args[0]
+            gap_cls = java_class("org.telegram.ui.ActionBar.ActionBarPopupWindow$GapView")
+            for i in range(content.getItemsCount()):
+                child = content.getItemAt(i)
+                if child is None or child.getVisibility() != View.VISIBLE or gap_cls.isInstance(child):
+                    continue
+                child.animate().cancel()
+                child.setAlpha(0.0)
+                child.setTranslationY(0.0)
+                child.animate().alpha(1.0 if child.isEnabled() else 0.5).setStartDelay(20).setDuration(150) \
+                    .setInterpolator(DecelerateInterpolator(1.5)).start()
+            self._blur(content, float(_dp(BLUR_IN_DP)), 0.0, 240)
+        except Exception:
+            pass
+
+    def _after_close(self, param):
+        if not self.active or not self.enabled or not self.anim_on:
+            return
+        try:
+            o = param.thisObject
+            if _field(o, "opened").getBoolean(o):
+                return
+            content = _field(o, "content").get(o)
+            if content is not None and _field(o, "animating").getBoolean(o):
+                self._blur(content, 0.0, float(_dp(BLUR_OUT_DP)), 130)
+        except Exception:
+            pass
+
+    def _after_finish(self, param):
+        try:
+            o = param.thisObject
+            content = _field(o, "content").get(o)
+            if content is not None:
+                old = self.blurs.pop(content.hashCode(), None)
+                if old is not None:
+                    old[0].cancel()
+                content.setRenderEffect(None)
         except Exception:
             pass
 
